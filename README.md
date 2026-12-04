@@ -53,9 +53,9 @@ Canonical local elevation layout after bootstrap:
 ### 5. Clip to bbox
 
 - Clips each input raster to its overlap with the configured bbox, on the pixel grid a full-bbox clip would use, and skips rasters that do not overlap
-- Reprojects to EPSG:4326 if needed, intersecting in EPSG:4326
+- Keeps one pixel of padding at internal clip edges for mosaic resampling. Reprojected inputs use a sparse temporary warp on the original target grid before cropping: changing GDAL’s warp dimensions can change nearest-neighbor values.
 - Deletes fully nodata outputs (empty clips)
-- `scripts/build_vrt.sh` sets the mosaic extent to the full bbox, so the mosaic bounds do not depend on which tiles exist
+- `scripts/build_vrt.sh` sets the mosaic extent to the grid of the original full-bbox clips, so trimming tiles does not shrink coverage
 
 ```bash
 ./scripts/clip_quebec.sh
@@ -335,7 +335,7 @@ Import script variables:
 
 Processing script overrides:
 
-- `BBOX_MIN_LON`, `BBOX_MIN_LAT`, `BBOX_MAX_LON`, `BBOX_MAX_LAT`: override the default Quebec-focused clip bbox used by `scripts/unpack_and_discover.sh`, `scripts/clip_quebec.sh`, and `scripts/build_vrt.sh` (use the same values for all three)
+- `BBOX_MIN_LON`, `BBOX_MIN_LAT`, `BBOX_MAX_LON`, `BBOX_MAX_LAT`: override the default Quebec-focused clip bbox used by `scripts/unpack_and_discover.sh` and `scripts/clip_quebec.sh`
 - `PARALLEL` (default `4`): number of parallel clip jobs used by `scripts/clip_quebec.sh`
 - `FORCE=1`: forces re-extraction in `scripts/unpack_and_discover.sh` and unconditional VRT rebuilds in `scripts/build_vrt.sh`
 
