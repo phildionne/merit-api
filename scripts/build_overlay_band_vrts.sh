@@ -16,7 +16,7 @@ fi
 
 if [[ ! -f "$MOSAIC_VRT" || $(find "$OVERLAY_DIR" -maxdepth 1 -name "*_elvhypsometric.tif" -newer "$MOSAIC_VRT" | wc -l) -gt 0 ]]; then
   echo "Building mosaic VRT: $MOSAIC_VRT"
-  gdalbuildvrt -q "$MOSAIC_VRT" "${inputs[@]}"
+  python3 "$ROOT_DIR/scripts/mosaic_grid.py" "$MOSAIC_VRT" "${inputs[@]}"
 else
   echo "Up to date: $MOSAIC_VRT"
 fi

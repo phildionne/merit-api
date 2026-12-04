@@ -191,6 +191,7 @@ source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "gunicorn" },
+    { name = "numpy" },
     { name = "rasterio" },
     { name = "uvicorn" },
 ]
@@ -215,6 +216,7 @@ test = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.165.1" },
     { name = "gunicorn", specifier = ">=27.0.1" },
+    { name = "numpy", specifier = ">=2.5.5" },
     { name = "rasterio", specifier = ">=1.5.2" },
     { name = "uvicorn", specifier = ">=0.55.0" },
 ]

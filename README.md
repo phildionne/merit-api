@@ -8,7 +8,7 @@ This is an end-to-end workflow to **manually download MERIT-Hydro data**, prepro
 
 ### 1. Install GDAL locally
 
-You need `gdalinfo`, `gdalwarp`, `gdal_translate`, `gdaldem`, `gdalbuildvrt`, `python3`, `curl`, `unzip`, and `tar` available in your `PATH`.
+You need GDAL 3.8 or newer (`gdalinfo`, `gdalwarp`, `gdal_translate`, `gdal_footprint`, `gdaldem`, `gdalbuildvrt`), `python3`, `curl`, `unzip`, and `tar` available in your `PATH`.
 
 ```bash
 brew install gdal
@@ -52,9 +52,10 @@ Canonical local elevation layout after bootstrap:
 
 ### 5. Clip to bbox
 
-- Clips each input raster to the configured bbox
-- Reprojects to EPSG:4326 if needed
+- Clips each input raster to its overlap with the configured bbox, on the pixel grid a full-bbox clip would use, and skips rasters that do not overlap
+- Keeps one pixel of padding at internal clip edges for mosaic resampling. Reprojected inputs use a sparse temporary warp on the original target grid before cropping: changing GDAL’s warp dimensions can change nearest-neighbor values.
 - Deletes fully nodata outputs (empty clips)
+- `scripts/build_vrt.sh` sets the mosaic extent to the grid of the original full-bbox clips, so trimming tiles does not shrink coverage
 
 ```bash
 ./scripts/clip_quebec.sh
@@ -495,6 +496,18 @@ It removes:
 - `data/raw/extracted/*`
 - `data/raw/tifs/*`
 - `data/canada/elv/clipped/*`
+
+## Sampling performance
+
+`POST /elevations` rounds coordinates to 5 decimals and deduplicates them. Batches of at least 32 unique in-bounds coordinates whose occupied 128×128 pixel buckets hold at least 2 points on average read band 1 once per occupied bucket (the smallest rectangle covering its points) and scatter values back in input order. Smaller or sparser batches use Rasterio's per-point `sample()`, which reads one 1×1 window per coordinate. Both paths return identical values, including nodata and edge pixels.
+
+On the local mosaic the two strategies were close for a 16-point line; by 32 points, the windowed read took 0.26 ms versus 0.42 ms pointwise. Scattered batches that averaged fewer than two points per bucket sometimes slowed down, so the sampler keeps the pointwise path for those too. To repeat the comparison:
+
+```bash
+uv run python scripts/benchmark_sampling.py data/mosaic/canada_elv.vrt
+```
+
+Each worker opens the DEM once, under a lock, with `rasterio.open(..., thread_safe=True)`, so concurrent requests in one worker can read it safely; the reader is closed at shutdown.
 
 ## Next steps
 
