@@ -46,7 +46,9 @@ for input in "${inputs[@]}"; do
 
   echo "Colorizing $input -> $output"
   gdaldem color-relief -alpha "$input" "$COLOR_FILE" "$tmp"
+  full_grid="$(python3 "$ROOT_DIR/scripts/mosaic_grid.py" full-grid "$input")"
   gdal_translate -of COG \
+    -mo "MERIT_FULL_GRID=$full_grid" \
     -co COMPRESS=DEFLATE \
     -co BIGTIFF=IF_SAFER \
     -co NUM_THREADS=ALL_CPUS \
