@@ -26,19 +26,24 @@ def prepare(base: Path, mode: str) -> tuple[Path, list[str]]:
     projected = mode == "projected"
     bbox = ["-78.21", "42.39", "-70.89", "48.2"]
     gt = from_origin(430000, 5170000, 750, 850) if projected else from_origin(-77, 46, 0.01, 0.023)
+    width, height = 400, 270
+    if mode == "half-pixel":
+        width, height = 551, 180
+        gt = from_origin(-75.0005, 50.0005, 0.001, 0.001)
+        bbox = ["-75.095", "49.692", "-74.796", "50.223"]
     with rasterio.open(
         src,
         "w",
         driver="GTiff",
-        width=400,
-        height=270,
+        width=width,
+        height=height,
         dtype="int32",
         count=1,
         crs="EPSG:32618" if projected else "EPSG:4326",
         transform=gt,
         nodata=-9999,
     ) as ds:
-        ds.write(np.arange(270 * 400, dtype="int32").reshape(270, 400), 1)
+        ds.write(np.arange(height * width, dtype="int32").reshape(height, width), 1)
         if mode in ("legacy", "projected"):
             ds.update_tags(description="EPSG:4326")
     return src, bbox
@@ -55,7 +60,7 @@ def run_clip(base: Path, bbox: list[str], **env: str) -> subprocess.CompletedPro
     )
 
 
-@pytest.mark.parametrize("mode", ["standard", "legacy", "projected"])
+@pytest.mark.parametrize("mode", ["standard", "legacy", "projected", "half-pixel"])
 def test_crop_reconstructs_original_full_clip(tmp_path: Path, mode: str) -> None:
     src, bbox = prepare(tmp_path, mode)
     full = tmp_path / "full.tif"

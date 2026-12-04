@@ -17,6 +17,7 @@ full-grid GRID
 import json
 import math
 import sys
+from collections.abc import Sequence
 from typing import NamedTuple
 from xml.etree import ElementTree
 
@@ -52,7 +53,7 @@ def read_grid(path: str) -> Grid:
     return Grid(gt[0], gt[1], gt[3], gt[5], width, height)
 
 
-def overlap(grid: Grid, footprint: Grid, bbox: list[float] | None = None, halo: int = 0) -> str:
+def overlap(grid: Grid, footprint: Grid, bbox: Sequence[float] = (), halo: int = 0) -> str:
     xmin, ymin = footprint.x(0), footprint.y(footprint.height)
     xmax, ymax = footprint.x(footprint.width), footprint.y(0)
     if bbox and (xmin >= bbox[2] or xmax <= bbox[0] or ymin >= bbox[3] or ymax <= bbox[1]):

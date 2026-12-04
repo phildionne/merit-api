@@ -76,9 +76,14 @@ process_one() {
         "$in_tif" "$region"
     else
       gdalwarp -q -of VRT "${warp_args[@]}" "$in_tif" "$region"
+      clip_source="$work_dir/warp.tif"
     fi
     gdal_translate -q -of VRT "$in_tif" "$work_dir/source.vrt"
     window="$(python3 "$window_script" overlap "$region" "$work_dir/source.vrt" "${bbox[@]}")"
+    if [ -n "$window" ] && [ "$clip_source" != "$region" ]; then
+      # A windowed warped VRT can break nearest-pixel ties differently than the original GTiff.
+      gdalwarp -q -co SPARSE_OK=YES "${warp_args[@]}" "$in_tif" "$clip_source"
+    fi
   else
     # Nonlinear warp approximations depend on GDAL's chunk layout. Keep the original warp
     # dimensions and default GTiff block shape; unallocated nodata blocks take no disk space.

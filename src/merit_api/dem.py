@@ -176,7 +176,7 @@ def _sample_unique(
         return _sample_pointwise(ds, coords)
     rows, cols = _pixel_indexes(ds, coords)
     groups = _window_groups(ds, rows, cols)
-    if len(coords) < _MIN_POINTS_PER_WINDOW * len(groups):
+    if sum(len(group) for group in groups) < _MIN_POINTS_PER_WINDOW * len(groups):
         return _sample_pointwise(ds, coords)
     return _read_windows(ds, len(coords), rows, cols, groups)
 
