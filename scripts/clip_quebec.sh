@@ -56,107 +56,59 @@ process_one() {
     return 0
   fi
 
+  work_dir="$(mktemp -d "$out_dir/.clip.XXXXXX")"
+  trap 'rm -rf "$work_dir"' EXIT
+  bbox=("$bbox_min_lon" "$bbox_min_lat" "$bbox_max_lon" "$bbox_max_lat")
   info="$(gdalinfo "$in_tif")"
+  nodata_val="$(awk -F'=' '/NoData Value=/{print $2; exit}' <<<"$info")"
+  nodata_val="${nodata_val:--9999}"
+  identity="$(gdalinfo -json "$in_tif" | python3 "$window_script" identity)"
+  region="$work_dir/region.vrt"
+  clip_source="$region"
+  warp_args=(-te "${bbox[@]}" -t_srs EPSG:4326 -r near -dstnodata "$nodata_val"
+    -multi -wo "NUM_THREADS=$warp_threads")
 
-  nodata_val="$(printf '%s\n' "$info" | awk -F'=' '/NoData Value=/{print $2; exit}')"
-  if [ -z "$nodata_val" ]; then
-    nodata_val="-9999"
-  fi
-
-  # Fast filename-based skip: MERIT tiles use n/s + lat, e/w + lon in degrees.
-  if [[ "$base_name" =~ ^([ns])([0-9]+)([ew])([0-9]+)_ ]]; then
-    lat_sign="${BASH_REMATCH[1]}"
-    lat_deg="${BASH_REMATCH[2]}"
-    lon_sign="${BASH_REMATCH[3]}"
-    lon_deg="${BASH_REMATCH[4]}"
-
-    lat0=$((10#${lat_deg}))
-    lon0=$((10#${lon_deg}))
-
-    if [ "$lat_sign" = "s" ]; then
-      lat0=$(( -lat0 ))
+  if [ "$identity" = yes ]; then
+    # The old text match selects a different grid than gdalwarp on subpixel-aligned tiles.
+    if [[ "$info" == *'EPSG","4326'* || "$info" == *'EPSG,4326'* || "$info" == *'EPSG:4326'* ]]; then
+      gdal_translate -q -of VRT -a_nodata "$nodata_val" \
+        -projwin "$bbox_min_lon" "$bbox_max_lat" "$bbox_max_lon" "$bbox_min_lat" \
+        "$in_tif" "$region"
+    else
+      gdalwarp -q -of VRT "${warp_args[@]}" "$in_tif" "$region"
     fi
-    if [ "$lon_sign" = "w" ]; then
-      lon0=$(( -lon0 ))
-    fi
-
-    # Tiles are 5x5 degrees for MERIT. Compute tile bounds.
-    lat_min="$lat0"
-    lat_max=$((lat0 + 5))
-    lon_min="$lon0"
-    lon_max=$((lon0 + 5))
-
-    if ! awk -v minx="$bbox_min_lon" -v miny="$bbox_min_lat" -v maxx="$bbox_max_lon" -v maxy="$bbox_max_lat" \
-      -v tminx="$lon_min" -v tminy="$lat_min" -v tmaxx="$lon_max" -v tmaxy="$lat_max" \
-      'BEGIN{ if (maxx < tminx || minx > tmaxx || maxy < tminy || miny > tmaxy) exit 1; else exit 0 }'; then
-      echo "Skipping tile outside bbox (filename-based): $in_tif"
-      return 0
-    fi
-  fi
-
-  # Clip only the overlap between the source and the region, on the grid the full-region clip
-  # produces (anchored on the region, not on the source), so pixel values do not change.
-  # build_vrt.sh restores the full region as the mosaic extent. The VRTs read no pixels.
-  work_dir="$(mktemp -d)"
-  if printf '%s\n' "$info" | grep -q 'EPSG","4326' || printf '%s\n' "$info" | grep -q 'EPSG,4326' || printf '%s\n' "$info" | grep -q 'EPSG:4326'; then
-    gdal_translate -q -of VRT \
-      -projwin "$bbox_min_lon" "$bbox_max_lat" "$bbox_max_lon" "$bbox_min_lat" \
-      -a_nodata "$nodata_val" \
-      "$in_tif" "$work_dir/region.vrt"
-    window="$(python3 "$window_script" overlap "$work_dir/region.vrt" "$in_tif")"
-    if [ -n "$window" ]; then
-      read -r xoff yoff xsize ysize _ <<<"$window"
-      echo "Clipping (EPSG:4326 fast path) $in_tif -> $out_tif"
-      gdal_translate -srcwin "$xoff" "$yoff" "$xsize" "$ysize" "$work_dir/region.vrt" "$out_tif"
-    fi
+    gdal_translate -q -of VRT "$in_tif" "$work_dir/source.vrt"
+    window="$(python3 "$window_script" overlap "$region" "$work_dir/source.vrt" "${bbox[@]}")"
   else
-    # Intersect in the target CRS: the source's warped footprint against the region grid.
-    gdalwarp -q -of VRT \
-      -te "$bbox_min_lon" "$bbox_min_lat" "$bbox_max_lon" "$bbox_max_lat" \
-      -t_srs EPSG:4326 \
-      "$in_tif" "$work_dir/region.vrt"
-    gdalwarp -q -of VRT -t_srs EPSG:4326 "$in_tif" "$work_dir/footprint.vrt"
-    window="$(python3 "$window_script" overlap "$work_dir/region.vrt" "$work_dir/footprint.vrt")"
-    if [ -n "$window" ]; then
-      read -r _ _ _ _ te_min_x te_min_y te_max_x te_max_y res_x res_y <<<"$window"
-      echo "Clipping (reproject) $in_tif -> $out_tif"
-      gdalwarp \
-        -te "$te_min_x" "$te_min_y" "$te_max_x" "$te_max_y" \
-        -tr "$res_x" "$res_y" \
-        -t_srs EPSG:4326 \
-        -r near \
-        -dstnodata "$nodata_val" \
-        -multi -wo NUM_THREADS="$warp_threads" \
-        "$in_tif" "$out_tif"
-    fi
+    # Nonlinear warp approximations depend on GDAL's chunk layout. Keep the original warp
+    # dimensions and default GTiff block shape; unallocated nodata blocks take no disk space.
+    clip_source="$work_dir/warp.tif"
+    gdalwarp -q -co SPARSE_OK=YES "${warp_args[@]}" "$in_tif" "$clip_source"
+    gdal_translate -q -of VRT "$clip_source" "$region"
+    window="$(gdal_footprint -q -t_cs pixel -convex_hull -max_points unlimited \
+      -of GeoJSON -lco WRITE_BBOX=YES "$clip_source" /vsistdout/ | python3 "$window_script" valid-window "$region")"
   fi
-  rm -rf "$work_dir"
 
   if [ -z "$window" ]; then
-    echo "Skipping non-intersecting tile: $in_tif"
+    echo "Skipping tile with no overlap: $in_tif"
     return 0
   fi
-  remove_if_empty "$out_tif"
-  return 0
-}
-
-remove_if_empty() {
-  local out_tif="$1"
-  valid_percent="$(gdalinfo -stats "$out_tif" | awk -F'=' '/STATISTICS_VALID_PERCENT/{print $2; exit}')"
-  if [ -n "$valid_percent" ]; then
-    if awk -v vp="$valid_percent" 'BEGIN{ if ((vp + 0) == 0) exit 0; else exit 1 }'; then
-      echo "Clipped raster is empty (all nodata). Removing $out_tif"
-      rm -f "$out_tif"
-      rm -f "$out_tif.aux.xml"
-      return 0
-    fi
+  read -r xoff yoff xsize ysize _ <<<"$window"
+  full_grid="$(python3 "$window_script" full-grid "$region")"
+  result="$work_dir/clip.tif"
+  gdal_translate -q -srcwin "$xoff" "$yoff" "$xsize" "$ysize" \
+    -mo "MERIT_FULL_GRID=$full_grid" "$clip_source" "$result"
+  stats="$(gdalinfo -stats "$result")"
+  if [[ "$stats" =~ STATISTICS_VALID_PERCENT=0([[:space:]]|$) ]]; then
+    echo "Skipping empty clip: $in_tif"
+    return 0
   fi
-
-  return 0
+  mv "$result" "$out_tif"
+  echo "Clipped $in_tif -> $out_tif"
 }
 
-export -f process_one remove_if_empty
+export -f process_one
 export window_script out_dir bbox_min_lon bbox_min_lat bbox_max_lon bbox_max_lat warp_threads
 
 printf '%s\0' "${inputs[@]}" | \
-  xargs -0 -n 1 -P "$parallel" -I {} bash -c 'process_one "$@"' _ {}
+  xargs -0 -n 1 -P "$parallel" bash -euo pipefail -c 'process_one "$1"' _
