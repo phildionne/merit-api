@@ -8,7 +8,7 @@ This is an end-to-end workflow to **manually download MERIT-Hydro data**, prepro
 
 ### 1. Install GDAL locally
 
-You need `gdalinfo`, `gdalwarp`, `gdal_translate`, `gdaldem`, `gdalbuildvrt`, `python3`, `curl`, `unzip`, and `tar` available in your `PATH`.
+You need GDAL 3.8 or newer (`gdalinfo`, `gdalwarp`, `gdal_translate`, `gdal_footprint`, `gdaldem`, `gdalbuildvrt`), `python3`, `curl`, `unzip`, and `tar` available in your `PATH`.
 
 ```bash
 brew install gdal
