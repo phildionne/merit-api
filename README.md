@@ -501,7 +501,7 @@ It removes:
 
 `POST /elevations` rounds coordinates to 5 decimals and deduplicates them. Batches of at least 32 unique in-bounds coordinates whose occupied 128×128 pixel buckets hold at least 2 points on average read band 1 once per occupied bucket (the smallest rectangle covering its points) and scatter values back in input order. Smaller or sparser batches use Rasterio's per-point `sample()`, which reads one 1×1 window per coordinate. Both paths return identical values, including nodata and edge pixels.
 
-The thresholds come from `scripts/benchmark_sampling.py` on the local mosaic: below 32 points the two paths are within noise, and below about 2 points per bucket the windowed reads were 0.6–1.5× the per-point time, while at 2.5 or more they were consistently faster.
+On the local mosaic the two strategies were close for a 16-point line; by 32 points, the windowed read took 0.26 ms versus 0.42 ms pointwise. Scattered batches that averaged fewer than two points per bucket sometimes slowed down, so the sampler keeps the pointwise path for those too. To repeat the comparison:
 
 ```bash
 uv run python scripts/benchmark_sampling.py data/mosaic/canada_elv.vrt

@@ -127,8 +127,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "api_key_configured": api_key_is_configured(app.state.config),
             },
         )
-        yield
-        dem.close_dataset()
+        try:
+            yield
+        finally:
+            dem.close_dataset()
 
     app = FastAPI(
         title="MERIT-Hydro API",

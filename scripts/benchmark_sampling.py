@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import cast
 
 import rasterio
+from rasterio.io import DatasetReader
 
 from merit_api import dem
 
@@ -43,7 +44,7 @@ def unique_rounded(points: Sequence[tuple[float, float]]) -> list[tuple[float, f
 
 
 def sample_windowed(
-    ds: dem.WindowedDataset,
+    ds: DatasetReader,
     coords: Sequence[tuple[float, float]],
 ) -> list[float]:
     rows, cols = dem._pixel_indexes(ds, coords)
@@ -69,19 +70,18 @@ def main() -> None:
     runs = cast(int, args.runs)
 
     with rasterio.open(dem_path, thread_safe=True) as ds:
-        windowed = cast(dem.WindowedDataset, ds)
-        dem._dataset = windowed
+        dem._dataset = ds
         print("| pattern | points | windows | per-point ms | windowed ms | sample_points ms |")
         print("|---|---:|---:|---:|---:|---:|")
         for name, make in (("line", line_points), ("scattered", scattered_points)):
             for size in SIZES:
                 points = make(size)
                 coords = unique_rounded(points)
-                rows, cols = dem._pixel_indexes(windowed, coords)
-                window_count = len(dem._window_groups(windowed, rows, cols))
-                assert dem._sample_pointwise(windowed, coords) == sample_windowed(windowed, coords)
-                pointwise = median_ms(partial(dem._sample_pointwise, windowed, coords), runs)
-                batched = median_ms(partial(sample_windowed, windowed, coords), runs)
+                rows, cols = dem._pixel_indexes(ds, coords)
+                window_count = len(dem._window_groups(ds, rows, cols))
+                assert dem._sample_pointwise(ds, coords) == sample_windowed(ds, coords)
+                pointwise = median_ms(partial(dem._sample_pointwise, ds, coords), runs)
+                batched = median_ms(partial(sample_windowed, ds, coords), runs)
                 public = median_ms(partial(dem.sample_points, points), runs)
                 cells = (name, size, window_count, f"{pointwise:.2f}", f"{batched:.2f}")
                 print("| " + " | ".join(str(cell) for cell in cells) + f" | {public:.2f} |")

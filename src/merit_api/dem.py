@@ -1,12 +1,13 @@
 import os
 import threading
-from collections.abc import Iterable, Iterator, Sequence
-from typing import Literal, Protocol, TypedDict, cast
+from collections.abc import Sequence
+from typing import Literal, TypedDict
 
 import numpy as np
 import rasterio
 from numpy.typing import NDArray
-from rasterio.transform import Affine, rowcol
+from rasterio.io import DatasetReader
+from rasterio.transform import rowcol
 from rasterio.windows import Window
 
 from .logging import get_logger
@@ -24,28 +25,7 @@ _MIN_POINTS_PER_WINDOW = 2.0
 _ROWCOL_CHUNK = 256
 
 
-class SampleDataset(Protocol):
-    bounds: Sequence[float]
-    nodata: float | int | None
-
-    def sample(
-        self,
-        coords: Iterable[tuple[float, float]],
-    ) -> Iterator[Sequence[float | int]]: ...
-
-
-class WindowedDataset(SampleDataset, Protocol):
-    transform: Affine
-    height: int
-    width: int
-    dtypes: Sequence[str]
-
-    def read(self, indexes: int, *, window: Window) -> NDArray[np.generic]: ...
-
-    def close(self) -> None: ...
-
-
-_dataset: SampleDataset | None = None
+_dataset: DatasetReader | None = None
 _dataset_lock = threading.Lock()
 logger = get_logger(__name__)
 
@@ -55,7 +35,7 @@ class SamplePointResult(TypedDict):
     status: Literal["ok", "nodata", "out_of_coverage"]
 
 
-def _open_dataset() -> SampleDataset:
+def _open_dataset() -> DatasetReader:
     global _dataset
     dataset = _dataset
     if dataset is not None:
@@ -68,7 +48,7 @@ def _open_dataset() -> SampleDataset:
                     "event": "opening_dem_dataset",
                 },
             )
-            _dataset = cast(SampleDataset, rasterio.open(_DEM_PATH, thread_safe=True))
+            _dataset = rasterio.open(_DEM_PATH, thread_safe=True)
             logger.info(
                 "dem_dataset_opened",
                 extra={
@@ -84,7 +64,7 @@ def close_dataset() -> None:
         dataset = _dataset
         _dataset = None
     if dataset is not None:
-        cast(WindowedDataset, dataset).close()
+        dataset.close()
         logger.info(
             "dem_dataset_closed",
             extra={
@@ -124,14 +104,14 @@ def _sample_value_to_tuple(
 
 
 def _sample_pointwise(
-    ds: SampleDataset,
+    ds: DatasetReader,
     coords: Sequence[tuple[float, float]],
 ) -> list[float]:
     return [sample[0] for sample in ds.sample([(lng, lat) for lat, lng in coords])]
 
 
 def _pixel_indexes(
-    ds: WindowedDataset,
+    ds: DatasetReader,
     coords: Sequence[tuple[float, float]],
 ) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
     rows: list[NDArray[np.int64]] = []
@@ -150,7 +130,7 @@ def _pixel_indexes(
 
 
 def _window_groups(
-    ds: WindowedDataset,
+    ds: DatasetReader,
     rows: NDArray[np.int64],
     cols: NDArray[np.int64],
 ) -> list[NDArray[np.intp]]:
@@ -166,7 +146,7 @@ def _window_groups(
 
 
 def _read_windows(
-    ds: WindowedDataset,
+    ds: DatasetReader,
     count: int,
     rows: NDArray[np.int64],
     cols: NDArray[np.int64],
@@ -189,17 +169,16 @@ def _read_windows(
 
 
 def _sample_unique(
-    ds: SampleDataset,
+    ds: DatasetReader,
     coords: Sequence[tuple[float, float]],
 ) -> list[float]:
     if len(coords) < _MIN_WINDOWED_POINTS:
         return _sample_pointwise(ds, coords)
-    windowed = cast(WindowedDataset, ds)
-    rows, cols = _pixel_indexes(windowed, coords)
-    groups = _window_groups(windowed, rows, cols)
+    rows, cols = _pixel_indexes(ds, coords)
+    groups = _window_groups(ds, rows, cols)
     if len(coords) < _MIN_POINTS_PER_WINDOW * len(groups):
         return _sample_pointwise(ds, coords)
-    return _read_windows(windowed, len(coords), rows, cols, groups)
+    return _read_windows(ds, len(coords), rows, cols, groups)
 
 
 def sample_points(
