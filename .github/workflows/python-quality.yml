@@ -6,16 +6,13 @@ on:
     branches:
       - main
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 jobs:
   quality:
     runs-on: ubuntu-latest
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7.0.1
 
       - name: Read mise tool versions
         id: tools
@@ -27,35 +24,31 @@ jobs:
           echo "python=$python_version" >> "$GITHUB_OUTPUT"
           echo "uv=$uv_version" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Python
-        uses: actions/setup-python@v6.2.0
-        with:
-          python-version: ${{ steps.tools.outputs.python }}
-
       - name: Install uv
-        uses: astral-sh/setup-uv@v7.6.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           version: ${{ steps.tools.outputs.uv }}
+          python-version: ${{ steps.tools.outputs.python }}
           enable-cache: true
 
       - name: Sync project
-        run: UV_CACHE_DIR=.uv-cache uv sync --locked --group dev
+        run: uv sync --locked --group dev
 
       - name: Compile check
-        run: UV_CACHE_DIR=.uv-cache uv run python -m compileall -q src tests scripts
+        run: uv run python -m compileall -q src tests scripts
 
       - name: Check Ruff formatting
-        run: UV_CACHE_DIR=.uv-cache uv run ruff format --check src tests scripts
+        run: uv run ruff format --check src tests scripts
 
       - name: Run Ruff lint checks
-        run: UV_CACHE_DIR=.uv-cache uv run ruff check .
+        run: uv run ruff check .
 
       - name: Run BasedPyright
         shell: bash
         run: |
           set -o pipefail
           output_file="$(mktemp)"
-          UV_CACHE_DIR=.uv-cache uv run basedpyright --project basedpyrightconfig.json 2>&1 | tee "$output_file"
+          uv run basedpyright --project basedpyrightconfig.json 2>&1 | tee "$output_file"
           {
             echo "## BasedPyright"
             echo
@@ -70,7 +63,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7.0.1
 
       - name: Read mise tool versions
         id: tools
@@ -82,19 +75,15 @@ jobs:
           echo "python=$python_version" >> "$GITHUB_OUTPUT"
           echo "uv=$uv_version" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Python
-        uses: actions/setup-python@v6.2.0
-        with:
-          python-version: ${{ steps.tools.outputs.python }}
-
       - name: Install uv
-        uses: astral-sh/setup-uv@v7.6.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           version: ${{ steps.tools.outputs.uv }}
+          python-version: ${{ steps.tools.outputs.python }}
           enable-cache: true
 
       - name: Sync project
-        run: UV_CACHE_DIR=.uv-cache uv sync --locked --group dev
+        run: uv sync --locked --group dev
 
       - name: Run tests
-        run: UV_CACHE_DIR=.uv-cache uv run pytest -q tests
+        run: uv run pytest -q tests

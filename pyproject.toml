@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69", "wheel"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,12 +7,12 @@ name = "merit-api"
 version = "0.1.0"
 description = "River elevation API backed by MERIT-Hydro data."
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.15"
 dependencies = [
-    "fastapi>=0.110.0",
-    "gunicorn>=21.2.0",
-    "rasterio>=1.4.4",
-    "uvicorn>=0.29.0",
+    "fastapi>=0.165.1",
+    "gunicorn>=27.0.1",
+    "rasterio>=1.5.2",
+    "uvicorn>=0.55.0",
 ]
 classifiers = ["Private :: Do Not Upload"]
 
@@ -22,12 +22,12 @@ dev = [
     { include-group = "test" },
 ]
 lint = [
-    "basedpyright==1.39.9",
-    "ruff==0.15.22",
+    "basedpyright>=1.40.2",
+    "ruff>=0.17.6",
 ]
 test = [
-    "httpx==0.28.1",
-    "pytest==9.1.1",
+    "httpx2>=2.18.0",
+    "pytest>=9.2.0",
 ]
 
 [tool.setuptools]
@@ -39,7 +39,7 @@ include = ["merit_api*"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py315"
 src = ["src", "tests", "scripts"]
 
 [tool.ruff.lint]

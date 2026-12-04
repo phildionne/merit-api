@@ -58,16 +58,18 @@ def test_build_summary_aggregates_statuses_for_exact_request_points(
         bounds=SimpleNamespace(left=-180, bottom=-90, right=180, top=90),
     )
 
-    with patch.object(dem, "_open_dataset", return_value=fake_dataset):
-        with patch.object(
+    with (
+        patch.object(dem, "_open_dataset", return_value=fake_dataset),
+        patch.object(
             dem,
             "sample_points",
             return_value=[
                 {"elevation_m": 10.0, "status": "ok"},
                 {"elevation_m": None, "status": "nodata"},
             ],
-        ) as sample_points:
-            summary = summary_module.build_summary(input_path)
+        ) as sample_points,
+    ):
+        summary = summary_module.build_summary(input_path)
 
     assert summary.point_count == 2
     assert summary.points_within_dem_bounds is True
@@ -97,13 +99,15 @@ def test_quality_matches_api_helper_output(write_payload: WritePayloadFn) -> Non
         bounds=SimpleNamespace(left=-180, bottom=-90, right=180, top=90),
     )
 
-    with patch.object(dem, "_open_dataset", return_value=fake_dataset):
-        with patch.object(
+    with (
+        patch.object(dem, "_open_dataset", return_value=fake_dataset),
+        patch.object(
             dem,
             "sample_points",
             side_effect=[[{"elevation_m": None, "status": status} for status in statuses]],
-        ):
-            summary = summary_module.build_summary(input_path)
+        ),
+    ):
+        summary = summary_module.build_summary(input_path)
 
     assert summary.quality == expected
 
@@ -124,16 +128,18 @@ def test_build_summary_preserves_duplicate_coordinate_points_as_requested(
         bounds=SimpleNamespace(left=-180, bottom=-90, right=180, top=90),
     )
 
-    with patch.object(dem, "_open_dataset", return_value=fake_dataset):
-        with patch.object(
+    with (
+        patch.object(dem, "_open_dataset", return_value=fake_dataset),
+        patch.object(
             dem,
             "sample_points",
             return_value=[
                 {"elevation_m": 10.0, "status": "ok"},
                 {"elevation_m": 10.0, "status": "ok"},
             ],
-        ) as sample_points:
-            summary = summary_module.build_summary(input_path)
+        ) as sample_points,
+    ):
+        summary = summary_module.build_summary(input_path)
 
     assert sample_points.call_count == 1
     assert summary.quality["total"] == 2

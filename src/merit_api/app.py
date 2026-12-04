@@ -1,11 +1,9 @@
-from __future__ import annotations
-
 import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, Request, Response, status
@@ -159,7 +157,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             if header_id:
                 request_id = header_id.strip()
         request.state.request_id = request_id or str(uuid.uuid4())
-        request.state.generated_at = datetime.now(timezone.utc)
+        request.state.generated_at = datetime.now(UTC)
         set_request_id(request.state.request_id)
 
         start = time.perf_counter()
