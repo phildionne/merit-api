@@ -7,6 +7,11 @@ cog_dir="$base_dir/data/canada/elv/cog"
 output_vrt="$base_dir/data/mosaic/canada_elv.vrt"
 force="${FORCE:-0}"
 
+bbox_min_lon="${BBOX_MIN_LON:--82}"
+bbox_min_lat="${BBOX_MIN_LAT:-43}"
+bbox_max_lon="${BBOX_MAX_LON:--51}"
+bbox_max_lat="${BBOX_MAX_LAT:-63}"
+
 shopt -s nullglob
 cogs=("$cog_dir"/*.tif "$cog_dir"/*.tiff)
 shopt -u nullglob
@@ -50,8 +55,16 @@ for src in sources:
     print(os.path.relpath(src, start=base_dir))
 PY
 
+# Clipped tiles cover only their overlap with the region, so pin the mosaic to the full region
+# snapped to the tile grid, as when every clip was padded to the region.
+mosaic_extent="$(
+  python3 "$base_dir/scripts/raster_window.py" region-grid "${cogs[0]}" \
+    "$bbox_min_lon" "$bbox_min_lat" "$bbox_max_lon" "$bbox_max_lat"
+)"
+read -r te_min_x te_min_y te_max_x te_max_y tr_x tr_y <<<"$mosaic_extent"
+
 echo "Building VRT: $output_vrt"
-(cd "$(dirname "$output_vrt")" && gdalbuildvrt -input_file_list "$tmp_list" "$(basename "$tmp_vrt")")
+(cd "$(dirname "$output_vrt")" && gdalbuildvrt -te "$te_min_x" "$te_min_y" "$te_max_x" "$te_max_y" -tr "$tr_x" "$tr_y" -input_file_list "$tmp_list" "$(basename "$tmp_vrt")")
 
 gdalinfo "$tmp_vrt" >/dev/null
 mv "$tmp_vrt" "$output_vrt"

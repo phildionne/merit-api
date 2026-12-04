@@ -52,9 +52,10 @@ Canonical local elevation layout after bootstrap:
 
 ### 5. Clip to bbox
 
-- Clips each input raster to the configured bbox
-- Reprojects to EPSG:4326 if needed
+- Clips each input raster to its overlap with the configured bbox, on the pixel grid a full-bbox clip would use, and skips rasters that do not overlap
+- Reprojects to EPSG:4326 if needed, intersecting in EPSG:4326
 - Deletes fully nodata outputs (empty clips)
+- `scripts/build_vrt.sh` sets the mosaic extent to the full bbox, so the mosaic bounds do not depend on which tiles exist
 
 ```bash
 ./scripts/clip_quebec.sh
@@ -334,7 +335,7 @@ Import script variables:
 
 Processing script overrides:
 
-- `BBOX_MIN_LON`, `BBOX_MIN_LAT`, `BBOX_MAX_LON`, `BBOX_MAX_LAT`: override the default Quebec-focused clip bbox used by `scripts/unpack_and_discover.sh` and `scripts/clip_quebec.sh`
+- `BBOX_MIN_LON`, `BBOX_MIN_LAT`, `BBOX_MAX_LON`, `BBOX_MAX_LAT`: override the default Quebec-focused clip bbox used by `scripts/unpack_and_discover.sh`, `scripts/clip_quebec.sh`, and `scripts/build_vrt.sh` (use the same values for all three)
 - `PARALLEL` (default `4`): number of parallel clip jobs used by `scripts/clip_quebec.sh`
 - `FORCE=1`: forces re-extraction in `scripts/unpack_and_discover.sh` and unconditional VRT rebuilds in `scripts/build_vrt.sh`
 
@@ -495,6 +496,18 @@ It removes:
 - `data/raw/extracted/*`
 - `data/raw/tifs/*`
 - `data/canada/elv/clipped/*`
+
+## Sampling performance
+
+`POST /elevations` rounds coordinates to 5 decimals and deduplicates them. Batches of at least 32 unique in-bounds coordinates whose occupied 128×128 pixel buckets hold at least 2 points on average read band 1 once per occupied bucket (the smallest rectangle covering its points) and scatter values back in input order. Smaller or sparser batches use Rasterio's per-point `sample()`, which reads one 1×1 window per coordinate. Both paths return identical values, including nodata and edge pixels.
+
+The thresholds come from `scripts/benchmark_sampling.py` on the local mosaic: below 32 points the two paths are within noise, and below about 2 points per bucket the windowed reads were 0.6–1.5× the per-point time, while at 2.5 or more they were consistently faster.
+
+```bash
+uv run python scripts/benchmark_sampling.py data/mosaic/canada_elv.vrt
+```
+
+Each worker opens the DEM once, under a lock, with `rasterio.open(..., thread_safe=True)`, so concurrent requests in one worker can read it safely; the reader is closed at shutdown.
 
 ## Next steps
 

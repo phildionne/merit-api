@@ -586,3 +586,10 @@ def test_width_endpoint_removed_returns_404(make_client: Callable[..., TestClien
         )
 
     assert response.status_code == 404
+
+
+def test_shutdown_closes_dem_dataset(make_client: Callable[..., TestClient]) -> None:
+    with patch.object(app_module.dem, "close_dataset") as close_dataset:
+        with make_client():
+            close_dataset.assert_not_called()
+        close_dataset.assert_called_once_with()

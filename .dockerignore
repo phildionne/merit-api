@@ -12,6 +12,7 @@ data/
 **/*.pyd
 *.log
 .venv/
+.uv-cache/
 tests/
 viewer/
 scripts/

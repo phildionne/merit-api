@@ -5,6 +5,7 @@ base_dir="$(cd "$(dirname "$0")/.." && pwd)"
 
 src_dir="$base_dir/data/raw/tifs"
 out_dir="$base_dir/data/canada/elv/clipped"
+window_script="$base_dir/scripts/raster_window.py"
 
 bbox_min_lon="${BBOX_MIN_LON:--82}"
 bbox_min_lat="${BBOX_MIN_LAT:-43}"
@@ -93,48 +94,54 @@ process_one() {
     fi
   fi
 
+  # Clip only the overlap between the source and the region, on the grid the full-region clip
+  # produces (anchored on the region, not on the source), so pixel values do not change.
+  # build_vrt.sh restores the full region as the mosaic extent. The VRTs read no pixels.
+  work_dir="$(mktemp -d)"
   if printf '%s\n' "$info" | grep -q 'EPSG","4326' || printf '%s\n' "$info" | grep -q 'EPSG,4326' || printf '%s\n' "$info" | grep -q 'EPSG:4326'; then
-    ul_line="$(printf '%s\n' "$info" | awk '/Upper Left/ {print; exit}')"
-    lr_line="$(printf '%s\n' "$info" | awk '/Lower Right/ {print; exit}')"
-    ul_lon="$(echo "$ul_line" | awk -F'[(),]' '{print $2}' | xargs)"
-    ul_lat="$(echo "$ul_line" | awk -F'[(),]' '{print $3}' | xargs)"
-    lr_lon="$(echo "$lr_line" | awk -F'[(),]' '{print $2}' | xargs)"
-    lr_lat="$(echo "$lr_line" | awk -F'[(),]' '{print $3}' | xargs)"
-
-    if [ -n "$ul_lon" ] && [ -n "$ul_lat" ] && [ -n "$lr_lon" ] && [ -n "$lr_lat" ]; then
-      if awk -v minx="$bbox_min_lon" -v miny="$bbox_min_lat" -v maxx="$bbox_max_lon" -v maxy="$bbox_max_lat" \
-        -v ulx="$ul_lon" -v uly="$ul_lat" -v lrx="$lr_lon" -v lry="$lr_lat" \
-        'BEGIN{ if (maxx < ulx || minx > lrx || maxy < lry || miny > uly) exit 1; else exit 0 }'; then
-        echo "Clipping (EPSG:4326 fast path) $in_tif -> $out_tif"
-        gdal_translate \
-          -projwin "$bbox_min_lon" "$bbox_max_lat" "$bbox_max_lon" "$bbox_min_lat" \
-          -a_nodata "$nodata_val" \
-          "$in_tif" "$out_tif"
-      else
-        echo "Skipping non-intersecting tile: $in_tif"
-        return 0
-      fi
-    else
-      echo "Could not parse bounds, falling back to gdalwarp: $in_tif"
+    gdal_translate -q -of VRT \
+      -projwin "$bbox_min_lon" "$bbox_max_lat" "$bbox_max_lon" "$bbox_min_lat" \
+      -a_nodata "$nodata_val" \
+      "$in_tif" "$work_dir/region.vrt"
+    window="$(python3 "$window_script" overlap "$work_dir/region.vrt" "$in_tif")"
+    if [ -n "$window" ]; then
+      read -r xoff yoff xsize ysize _ <<<"$window"
+      echo "Clipping (EPSG:4326 fast path) $in_tif -> $out_tif"
+      gdal_translate -srcwin "$xoff" "$yoff" "$xsize" "$ysize" "$work_dir/region.vrt" "$out_tif"
+    fi
+  else
+    # Intersect in the target CRS: the source's warped footprint against the region grid.
+    gdalwarp -q -of VRT \
+      -te "$bbox_min_lon" "$bbox_min_lat" "$bbox_max_lon" "$bbox_max_lat" \
+      -t_srs EPSG:4326 \
+      "$in_tif" "$work_dir/region.vrt"
+    gdalwarp -q -of VRT -t_srs EPSG:4326 "$in_tif" "$work_dir/footprint.vrt"
+    window="$(python3 "$window_script" overlap "$work_dir/region.vrt" "$work_dir/footprint.vrt")"
+    if [ -n "$window" ]; then
+      read -r _ _ _ _ te_min_x te_min_y te_max_x te_max_y res_x res_y <<<"$window"
+      echo "Clipping (reproject) $in_tif -> $out_tif"
       gdalwarp \
-        -te "$bbox_min_lon" "$bbox_min_lat" "$bbox_max_lon" "$bbox_max_lat" \
+        -te "$te_min_x" "$te_min_y" "$te_max_x" "$te_max_y" \
+        -tr "$res_x" "$res_y" \
         -t_srs EPSG:4326 \
         -r near \
         -dstnodata "$nodata_val" \
         -multi -wo NUM_THREADS="$warp_threads" \
         "$in_tif" "$out_tif"
     fi
-  else
-    echo "Clipping (reproject) $in_tif -> $out_tif"
-    gdalwarp \
-      -te "$bbox_min_lon" "$bbox_min_lat" "$bbox_max_lon" "$bbox_max_lat" \
-      -t_srs EPSG:4326 \
-      -r near \
-      -dstnodata "$nodata_val" \
-      -multi -wo NUM_THREADS="$warp_threads" \
-      "$in_tif" "$out_tif"
   fi
+  rm -rf "$work_dir"
 
+  if [ -z "$window" ]; then
+    echo "Skipping non-intersecting tile: $in_tif"
+    return 0
+  fi
+  remove_if_empty "$out_tif"
+  return 0
+}
+
+remove_if_empty() {
+  local out_tif="$1"
   valid_percent="$(gdalinfo -stats "$out_tif" | awk -F'=' '/STATISTICS_VALID_PERCENT/{print $2; exit}')"
   if [ -n "$valid_percent" ]; then
     if awk -v vp="$valid_percent" 'BEGIN{ if ((vp + 0) == 0) exit 0; else exit 1 }'; then
@@ -148,8 +155,8 @@ process_one() {
   return 0
 }
 
-export -f process_one
-export out_dir bbox_min_lon bbox_min_lat bbox_max_lon bbox_max_lat warp_threads
+export -f process_one remove_if_empty
+export window_script out_dir bbox_min_lon bbox_min_lat bbox_max_lon bbox_max_lat warp_threads
 
 printf '%s\0' "${inputs[@]}" | \
   xargs -0 -n 1 -P "$parallel" -I {} bash -c 'process_one "$@"' _ {}
