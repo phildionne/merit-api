@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
-from httpx import Response as HttpxResponse
+from httpx2 import Response as HttpxResponse
 from rasterio.errors import RasterioIOError
 
 from merit_api import app as app_module
@@ -64,9 +64,11 @@ def _sample_point(point_id: str, lng: float, lat: float) -> dict[str, object]:
 
 
 def test_health_is_liveness_only(make_client: Callable[..., TestClient]) -> None:
-    with patch.object(app_module.dem, "_open_dataset", side_effect=RasterioIOError("dem missing")):
-        with make_client() as client:
-            response = client.get("/health")
+    with (
+        patch.object(app_module.dem, "_open_dataset", side_effect=RasterioIOError("dem missing")),
+        make_client() as client,
+    ):
+        response = client.get("/health")
 
     assert response.status_code == 200
     assert response.json() == {"ok": True, "status": "alive"}
@@ -75,9 +77,11 @@ def test_health_is_liveness_only(make_client: Callable[..., TestClient]) -> None
 def test_ready_returns_service_specific_checks(
     make_client: Callable[..., TestClient],
 ) -> None:
-    with patch.object(app_module.dem, "_open_dataset", side_effect=RasterioIOError("dem missing")):
-        with make_client() as client:
-            response = client.get("/ready")
+    with (
+        patch.object(app_module.dem, "_open_dataset", side_effect=RasterioIOError("dem missing")),
+        make_client() as client,
+    ):
+        response = client.get("/ready")
 
     assert response.status_code == 503
     assert response.json() == {
@@ -90,9 +94,11 @@ def test_ready_returns_service_specific_checks(
 def test_ready_returns_503_when_api_key_not_configured(
     make_client: Callable[..., TestClient],
 ) -> None:
-    with patch.object(app_module.dem, "_open_dataset", return_value=object()):
-        with make_client(api_key="") as client:
-            response = client.get("/ready")
+    with (
+        patch.object(app_module.dem, "_open_dataset", return_value=object()),
+        make_client(api_key="") as client,
+    ):
+        response = client.get("/ready")
 
     assert response.status_code == 503
     assert response.json() == {
@@ -105,19 +111,21 @@ def test_ready_returns_503_when_api_key_not_configured(
 def test_post_elevations_requires_api_key(make_client: Callable[..., TestClient]) -> None:
     request_payload = _elevations_request([_sample_point("point-0", -71.2080, 46.8139)])
 
-    with patch.object(app_module.dem, "_open_dataset", return_value=object()):
-        with patch.object(
+    with (
+        patch.object(app_module.dem, "_open_dataset", return_value=object()),
+        patch.object(
             app_module.dem,
             "sample_points",
             return_value=[{"elevation_m": 123.45, "status": "ok"}],
-        ) as sample_points:
-            with make_client() as client:
-                unauthorized = client.post("/elevations", json=request_payload)
-                authorized = client.post(
-                    "/elevations",
-                    headers={"X-API-Key": "test-api-key"},
-                    json=request_payload,
-                )
+        ) as sample_points,
+        make_client() as client,
+    ):
+        unauthorized = client.post("/elevations", json=request_payload)
+        authorized = client.post(
+            "/elevations",
+            headers={"X-API-Key": "test-api-key"},
+            json=request_payload,
+        )
 
     _ = _assert_error(unauthorized, "unauthorized", 401)
     assert authorized.status_code == 200
@@ -135,13 +143,15 @@ def test_post_elevations_requires_api_key(make_client: Callable[..., TestClient]
 def test_post_elevations_returns_not_ready_when_server_api_key_missing(
     make_client: Callable[..., TestClient],
 ) -> None:
-    with patch.object(app_module.dem, "_open_dataset", return_value=object()):
-        with make_client(api_key="") as client:
-            response = client.post(
-                "/elevations",
-                headers={"X-API-Key": "any-key"},
-                json=_elevations_request([_sample_point("point-0", -71.2080, 46.8139)]),
-            )
+    with (
+        patch.object(app_module.dem, "_open_dataset", return_value=object()),
+        make_client(api_key="") as client,
+    ):
+        response = client.post(
+            "/elevations",
+            headers={"X-API-Key": "any-key"},
+            json=_elevations_request([_sample_point("point-0", -71.2080, 46.8139)]),
+        )
 
     body = _assert_error(response, "not_ready", 503)
     assert body["error"]["message"] == "API key not configured"
@@ -150,18 +160,20 @@ def test_post_elevations_returns_not_ready_when_server_api_key_missing(
 def test_post_elevations_returns_not_ready_when_dem_read_fails_during_sampling(
     make_client: Callable[..., TestClient],
 ) -> None:
-    with patch.object(app_module.dem, "_open_dataset", return_value=object()):
-        with patch.object(
+    with (
+        patch.object(app_module.dem, "_open_dataset", return_value=object()),
+        patch.object(
             app_module.dem,
             "sample_points",
             side_effect=RasterioIOError("tile missing"),
-        ):
-            with make_client() as client:
-                response = client.post(
-                    "/elevations",
-                    headers={"X-API-Key": "test-api-key"},
-                    json=_elevations_request([_sample_point("point-0", -71.2080, 46.8139)]),
-                )
+        ),
+        make_client() as client,
+    ):
+        response = client.post(
+            "/elevations",
+            headers={"X-API-Key": "test-api-key"},
+            json=_elevations_request([_sample_point("point-0", -71.2080, 46.8139)]),
+        )
 
     body = _assert_error(response, "not_ready", 503)
     assert body["error"]["message"] == "DEM dataset not available"
@@ -170,18 +182,20 @@ def test_post_elevations_returns_not_ready_when_dem_read_fails_during_sampling(
 def test_post_elevations_out_of_coverage_returns_200(
     make_client: Callable[..., TestClient],
 ) -> None:
-    with patch.object(app_module.dem, "_open_dataset", return_value=object()):
-        with patch.object(
+    with (
+        patch.object(app_module.dem, "_open_dataset", return_value=object()),
+        patch.object(
             app_module.dem,
             "sample_points",
             return_value=[{"elevation_m": None, "status": "out_of_coverage"}],
-        ):
-            with make_client() as client:
-                response = client.post(
-                    "/elevations",
-                    headers={"X-API-Key": "test-api-key"},
-                    json=_elevations_request([_sample_point("point-0", -71.2080, 46.8139)]),
-                )
+        ),
+        make_client() as client,
+    ):
+        response = client.post(
+            "/elevations",
+            headers={"X-API-Key": "test-api-key"},
+            json=_elevations_request([_sample_point("point-0", -71.2080, 46.8139)]),
+        )
 
     assert response.status_code == 200
     payload = response.json()
@@ -205,8 +219,9 @@ def test_post_mixed_status_quality_and_coverage_ratio(
         ]
     )
 
-    with patch.object(app_module.dem, "_open_dataset", return_value=object()):
-        with patch.object(
+    with (
+        patch.object(app_module.dem, "_open_dataset", return_value=object()),
+        patch.object(
             app_module.dem,
             "sample_points",
             return_value=[
@@ -215,13 +230,14 @@ def test_post_mixed_status_quality_and_coverage_ratio(
                 {"elevation_m": None, "status": "nodata"},
                 {"elevation_m": None, "status": "out_of_coverage"},
             ],
-        ):
-            with make_client() as client:
-                response = client.post(
-                    "/elevations",
-                    headers={"X-API-Key": "test-api-key"},
-                    json=request_payload,
-                )
+        ),
+        make_client() as client,
+    ):
+        response = client.post(
+            "/elevations",
+            headers={"X-API-Key": "test-api-key"},
+            json=request_payload,
+        )
 
     assert response.status_code == 200
     payload = response.json()
@@ -249,21 +265,23 @@ def test_repeated_coordinates_with_different_ids_preserve_order(
         ]
     )
 
-    with patch.object(app_module.dem, "_open_dataset", return_value=object()):
-        with patch.object(
+    with (
+        patch.object(app_module.dem, "_open_dataset", return_value=object()),
+        patch.object(
             app_module.dem,
             "sample_points",
             return_value=[
                 {"elevation_m": 10.0, "status": "ok"},
                 {"elevation_m": 10.0, "status": "ok"},
             ],
-        ) as sample_points:
-            with make_client() as client:
-                response = client.post(
-                    "/elevations",
-                    headers={"X-API-Key": "test-api-key"},
-                    json=request_payload,
-                )
+        ) as sample_points,
+        make_client() as client,
+    ):
+        response = client.post(
+            "/elevations",
+            headers={"X-API-Key": "test-api-key"},
+            json=request_payload,
+        )
 
     assert response.status_code == 200
     payload = response.json()
@@ -334,20 +352,22 @@ def test_large_point_batch_is_accepted_when_request_body_fits(
         for idx in range(1500)
     ]
 
-    with patch.object(app_module.dem, "_open_dataset", return_value=object()):
-        with patch.object(
+    with (
+        patch.object(app_module.dem, "_open_dataset", return_value=object()),
+        patch.object(
             app_module.dem,
             "sample_points",
             side_effect=lambda coords: [
                 {"elevation_m": float(idx), "status": "ok"} for idx, _ in enumerate(coords)
             ],
-        ) as sample_points:
-            with make_client() as client:
-                response = client.post(
-                    "/elevations",
-                    headers={"X-API-Key": "test-api-key"},
-                    json=_elevations_request(points),
-                )
+        ) as sample_points,
+        make_client() as client,
+    ):
+        response = client.post(
+            "/elevations",
+            headers={"X-API-Key": "test-api-key"},
+            json=_elevations_request(points),
+        )
 
     assert response.status_code == 200
     body = response.json()
@@ -419,13 +439,15 @@ def test_chunked_request_without_content_length_streams_to_route() -> None:
             "server": ("testserver", 80),
         }
 
-        with patch.object(app_module.dem, "_open_dataset", return_value=object()):
-            with patch.object(
+        with (
+            patch.object(app_module.dem, "_open_dataset", return_value=object()),
+            patch.object(
                 app_module.dem,
                 "sample_points",
                 return_value=[{"elevation_m": 10.0, "status": "ok"}],
-            ) as sample_points:
-                await app(scope, receive, send)
+            ) as sample_points,
+        ):
+            await app(scope, receive, send)
         return sent, sample_points.call_count
 
     messages, sample_points_call_count = asyncio.run(run_request())
@@ -493,9 +515,11 @@ def test_chunked_request_body_larger_than_limit_returns_413() -> None:
             "server": ("testserver", 80),
         }
 
-        with patch.object(app_module.dem, "_open_dataset", return_value=object()):
-            with patch.object(app_module.dem, "sample_points", return_value=[]) as sample_points:
-                await app(scope, receive, send)
+        with (
+            patch.object(app_module.dem, "_open_dataset", return_value=object()),
+            patch.object(app_module.dem, "sample_points", return_value=[]) as sample_points,
+        ):
+            await app(scope, receive, send)
         return sent, receive_calls, sample_points.call_count, len(messages)
 
     messages, receive_calls, sample_points_call_count, remaining_messages = asyncio.run(
@@ -519,23 +543,25 @@ def test_chunked_request_body_larger_than_limit_returns_413() -> None:
 def test_request_id_echo_and_generation(make_client: Callable[..., TestClient]) -> None:
     request_payload = _elevations_request([_sample_point("point-0", -71.2080, 46.8139)])
 
-    with patch.object(app_module.dem, "_open_dataset", return_value=object()):
-        with patch.object(
+    with (
+        patch.object(app_module.dem, "_open_dataset", return_value=object()),
+        patch.object(
             app_module.dem,
             "sample_points",
             return_value=[{"elevation_m": 8.0, "status": "ok"}],
-        ):
-            with make_client() as client:
-                echoed = client.post(
-                    "/elevations",
-                    headers={"X-API-Key": "test-api-key", "X-Request-ID": "req-123"},
-                    json=request_payload,
-                )
-                generated = client.post(
-                    "/elevations",
-                    headers={"X-API-Key": "test-api-key"},
-                    json=request_payload,
-                )
+        ),
+        make_client() as client,
+    ):
+        echoed = client.post(
+            "/elevations",
+            headers={"X-API-Key": "test-api-key", "X-Request-ID": "req-123"},
+            json=request_payload,
+        )
+        generated = client.post(
+            "/elevations",
+            headers={"X-API-Key": "test-api-key"},
+            json=request_payload,
+        )
 
     assert echoed.status_code == 200
     assert generated.status_code == 200

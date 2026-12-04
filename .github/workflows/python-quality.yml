@@ -6,16 +6,13 @@ on:
     branches:
       - main
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 jobs:
   quality:
     runs-on: ubuntu-latest
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7.0.1
 
       - name: Read mise tool versions
         id: tools
@@ -27,15 +24,11 @@ jobs:
           echo "python=$python_version" >> "$GITHUB_OUTPUT"
           echo "uv=$uv_version" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Python
-        uses: actions/setup-python@v6.2.0
-        with:
-          python-version: ${{ steps.tools.outputs.python }}
-
       - name: Install uv
-        uses: astral-sh/setup-uv@v7.6.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           version: ${{ steps.tools.outputs.uv }}
+          python-version: ${{ steps.tools.outputs.python }}
           enable-cache: true
 
       - name: Sync project
@@ -70,7 +63,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7.0.1
 
       - name: Read mise tool versions
         id: tools
@@ -82,15 +75,11 @@ jobs:
           echo "python=$python_version" >> "$GITHUB_OUTPUT"
           echo "uv=$uv_version" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Python
-        uses: actions/setup-python@v6.2.0
-        with:
-          python-version: ${{ steps.tools.outputs.python }}
-
       - name: Install uv
-        uses: astral-sh/setup-uv@v7.6.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           version: ${{ steps.tools.outputs.uv }}
+          python-version: ${{ steps.tools.outputs.python }}
           enable-cache: true
 
       - name: Sync project

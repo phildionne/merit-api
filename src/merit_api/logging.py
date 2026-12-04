@@ -3,7 +3,7 @@ import json
 import logging
 import logging.config
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, override
 
 request_id_context: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -43,7 +43,7 @@ class JsonFormatter(logging.Formatter):
     @override
     def format(self, record: logging.LogRecord) -> str:
         payload: dict[str, Any] = {
-            "timestamp": datetime.fromtimestamp(record.created, tz=timezone.utc)
+            "timestamp": datetime.fromtimestamp(record.created, tz=UTC)
             .isoformat(timespec="milliseconds")
             .replace("+00:00", "Z"),
             "level": record.levelname.lower(),

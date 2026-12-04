@@ -1,6 +1,4 @@
-from __future__ import annotations
-
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, field_serializer, model_validator
@@ -13,7 +11,7 @@ class ElevationPointRequest(BaseModel):
     coordinates: tuple[float, float]
 
     @model_validator(mode="after")
-    def validate_point(self) -> "ElevationPointRequest":
+    def validate_point(self) -> ElevationPointRequest:
         if not self.id.strip():
             raise ValueError("Point id must be a non-empty string")
 
@@ -31,7 +29,7 @@ class ElevationsRequestBody(BaseModel):
     points: list[ElevationPointRequest]
 
     @model_validator(mode="after")
-    def validate_points(self) -> "ElevationsRequestBody":
+    def validate_points(self) -> ElevationsRequestBody:
         if not self.points:
             raise ValueError("points must contain at least one point")
 
@@ -66,7 +64,7 @@ class SourceMetaResponse(BaseModel):
 
     @field_serializer("generated_at")
     def serialize_generated_at(self, generated_at: datetime) -> str:
-        return generated_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        return generated_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 class QualityResponse(BaseModel):

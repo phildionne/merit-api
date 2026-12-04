@@ -70,7 +70,7 @@ def _sample_to_result(elev: float | None, nodata: bool) -> SamplePointResult:
 
 def _sample_value_to_tuple(
     raw_value: Sequence[float | int],
-    nodata_value: float | int | None,
+    nodata_value: float | None,
 ) -> tuple[float | None, bool]:
     value = raw_value[0]
     if nodata_value is not None and value == nodata_value:

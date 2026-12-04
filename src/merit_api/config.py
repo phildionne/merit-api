@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import os
 from typing import ClassVar
 
@@ -30,7 +28,7 @@ class AppConfig(BaseModel):
     enable_docs: bool = True
 
     @classmethod
-    def from_env(cls) -> "AppConfig":
+    def from_env(cls) -> AppConfig:
         env = os.environ
         return cls(
             api_key=(env.get("API_KEY") or "").strip(),

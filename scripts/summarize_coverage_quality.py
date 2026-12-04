@@ -18,9 +18,9 @@ if str(SRC_ROOT) not in sys.path:
 if "DEM_PATH" not in os.environ and DEFAULT_LOCAL_DEM_PATH.exists():
     os.environ["DEM_PATH"] = str(DEFAULT_LOCAL_DEM_PATH)
 
-from merit_api import dem  # noqa: E402
-from merit_api import profile as profile_module  # noqa: E402
-from merit_api.models import ElevationsRequestBody  # noqa: E402
+from merit_api import dem
+from merit_api import profile as profile_module
+from merit_api.models import ElevationsRequestBody
 
 
 @dataclass(frozen=True)
@@ -158,7 +158,7 @@ def main() -> int:
     args = _parser().parse_args()
     try:
         summary = build_summary(Path(args.input_path))
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
