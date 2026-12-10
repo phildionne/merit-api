@@ -76,3 +76,35 @@ def test_prepare_native_grid_and_invalidates_when_source_or_bbox_changes(tmp_pat
     with rasterio.open(output) as dataset:
         assert dataset.width < window.width
     assert not output.with_suffix(".partial.tif").exists()
+
+
+def test_prepare_rebuilds_tail_truncated_multiblock_clip(tmp_path: Path) -> None:
+    source = tmp_path / "source.tif"
+    output = tmp_path / "clip.tif"
+    data = np.arange(1024 * 1024, dtype=np.float32).reshape(1024, 1024)
+    with rasterio.open(
+        source,
+        "w",
+        driver="GTiff",
+        width=1024,
+        height=1024,
+        count=1,
+        dtype="float32",
+        crs="EPSG:3979",
+        transform=from_origin(1_700_000, 400_000, 30, 30),
+        nodata=-32767,
+    ) as dst:
+        dst.write(data, 1)
+    bbox = (-82.0, 43.0, -51.0, 63.0)
+    prepare_mrdem.prepare(str(source), output, bbox)
+    initial_size = output.stat().st_size
+    with rasterio.open(output) as dataset:
+        assert dataset.width == 1024
+        offset = int(dataset.get_tag_item("BLOCK_OFFSET_1_1", "TIFF", bidx=1))
+    with output.open("r+b") as fh:
+        _ = fh.truncate(offset)
+    assert output.stat().st_size < initial_size
+    prepare_mrdem.prepare(str(source), output, bbox)
+    assert output.stat().st_size == initial_size
+    with rasterio.open(output) as dataset:
+        np.testing.assert_array_equal(dataset.read(1), data)

@@ -1,6 +1,6 @@
 # MERIT-API
 
-River elevation API backed by [NRCan CanElevation MRDEM-30 DTM](https://datacube.services.geo.ca/pgstac/api/collections/mrdem-30) (OGL-Canada), using the native 30 m Canada Atlas Lambert grid (EPSG:3979) and elevations in metres relative to CGVD2013. The service name and HTTP contract remain unchanged.
+River elevation API backed by [NRCan CanElevation MRDEM-30 DTM](https://datacube.services.geo.ca/pgstac/api/collections/mrdem-30) (OGL-Canada), using the native 30 m Canada Atlas Lambert grid (EPSG:3979) and elevations in metres relative to CGVD2013. The service name and existing HTTP response fields remain unchanged; `source.provider` identifies the actual data source.
 
 The API queries a local Québec-area Cloud Optimized GeoTIFF (COG), taking the minimum valid elevation among the containing cell and its eight neighbors. There are no request-time calls to NRCan.
 
@@ -134,6 +134,7 @@ Example response shape:
 {
   "version": 1,
   "source": {
+    "provider": "mrdem",
     "generated_at": "2026-03-17T12:00:00.000Z",
     "request_id": "req-123"
   },
@@ -173,6 +174,7 @@ API Endpoints:
   - Rejects request bodies larger than `MAX_REQUEST_BODY_BYTES` (default `2000000`) with HTTP 413 and `error.code="payload_too_large"`.
   - Returns the original `id` alongside `elevation_m` and `status`; coordinates are transformed from WGS84 into the native grid. The minimum finite, non-nodata value of the containing cell and its eight neighbors is sampled once per unique pixel. Neighborhoods are clipped at raster edges; a neighborhood with no valid cells returns `nodata`.
   - Preserves point order in the response.
+  - Reports `source.provider: "mrdem"` so clients can track the actual source without deployment-specific configuration.
   - Aggregates `quality` from the returned point statuses.
   - Out-of-coverage points return `status: "out_of_coverage"` and `elevation_m: null` in the payload (HTTP 200).
 
@@ -261,13 +263,13 @@ The API emits structured JSON logs to `stdout`/`stderr` so Railway can index cus
 
 ### 4. Prepare MRDEM directly on the Railway volume
 
-After deploying the image, run the included preparation script inside the service:
+For a fresh service, deploy the image, then run the included preparation script inside the service. For an existing MERIT service, schedule a maintenance window: the MRDEM reader cannot serve legacy MERIT files, and `/ready` will return 503 during clip preparation. Before cutover, verify a complete independent copy of the legacy VRT and referenced COGs and check free space on the volume for the compressed clip and preparation scratch. Do not delete the existing dataset unless downtime and removal have been authorized. The national COG is approximately 78 GiB; the projected Québec clip is approximately 80,743 × 93,734 cells (28.2 GiB uncompressed), so storage and transfer time must be checked before starting.
 
 ```bash
 railway ssh --service merit-api 'python /app/scripts/prepare_mrdem.py'
 ```
 
-This writes `/data/mrdem/quebec-dtm.tif` and its manifest on the existing `merit-api-storage` volume. The national COG is not downloaded to the Mac or transferred as an archive. Keep the old MERIT files only as space permits; verify an independent rollback copy before deleting anything. `/health` remains live during preparation so the container can be reached through Railway SSH; `/ready` returns 503 until the new clip is usable.
+This writes `/data/mrdem/quebec-dtm.tif` and its manifest on the existing `merit-api-storage` volume. The national COG is not downloaded to the Mac or transferred as an archive. `/health` remains live during preparation so the container can be reached through Railway SSH; `/ready` returns 503 until the new clip is usable. To roll back, redeploy the previous MERIT-serving revision and restore its verified VRT/COG layout on `/data` from the independent copy if the original files were removed; verify `/ready` before resuming requests.
 
 ### 5. Verify the deployment end to end
 

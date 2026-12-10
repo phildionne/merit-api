@@ -1,6 +1,7 @@
 import os
 import threading
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Literal, TypedDict
 
 import numpy as np
@@ -72,6 +73,8 @@ def _open_dataset() -> DatasetReader:
                     "event": "opening_dem_dataset",
                 },
             )
+            if not Path(_DEM_PATH).is_file():
+                raise RasterioIOError("MRDEM path must be a local raster file")
             dataset = rasterio.open(_DEM_PATH, thread_safe=True)
             try:
                 validate_source(dataset)

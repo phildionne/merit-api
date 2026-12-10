@@ -268,9 +268,13 @@ def test_parallel_batches_match_serial_reference(
 
 
 def test_open_dataset_opens_once_under_concurrency_and_closes(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(dem, "_dataset", None)
+    path = tmp_path / "dem.tif"
+    path.touch()
+    monkeypatch.setattr(dem, "_DEM_PATH", str(path))
     opened: list[dict[str, object]] = []
 
     class FakeReader:

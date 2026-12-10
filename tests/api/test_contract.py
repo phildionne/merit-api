@@ -39,6 +39,7 @@ def make_client() -> Callable[..., TestClient]:
 def _assert_envelope(payload: dict[str, object], total_points: int) -> None:
     assert payload["version"] == 1
     assert "source" in payload
+    assert payload["source"]["provider"] == "mrdem"
     assert "generated_at" in payload["source"]
     assert "request_id" in payload["source"]
     assert payload["source"]["generated_at"].endswith("Z")
@@ -218,6 +219,19 @@ def test_ready_rejects_legacy_grid(
         dst.write(np.array([[100]], np.float32), 1)
     with make_client() as client:
         assert client.get("/ready").status_code == 503
+
+
+@pytest.mark.parametrize(
+    "path", ["https://example.invalid/dem.tif", "/vsicurl/https://example.invalid/dem.tif"]
+)
+def test_ready_rejects_remote_source_without_opening(
+    make_client: Callable[..., TestClient], monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    monkeypatch.setattr(app_module.dem, "_DEM_PATH", path)
+    monkeypatch.setattr(app_module.dem, "_dataset", None)
+    with patch.object(rasterio, "open") as open_dataset, make_client() as client:
+        assert client.get("/ready").status_code == 503
+        open_dataset.assert_not_called()
 
 
 def test_post_elevations_requires_api_key(make_client: Callable[..., TestClient]) -> None:

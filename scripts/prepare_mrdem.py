@@ -91,7 +91,8 @@ def prepare(source: str, output: Path, bbox: tuple[float, float, float, float]) 
         }
         if output.exists() and manifest.exists():
             try:
-                if json.loads(manifest.read_text()) == signature:
+                cached = json.loads(manifest.read_text())
+                if cached == {"signature": signature, "output_bytes": output.stat().st_size}:
                     with rasterio.open(output) as dataset:
                         validate_source(dataset)
                     print(f"MRDEM clip is current: {output}", flush=True)
@@ -124,7 +125,12 @@ def prepare(source: str, output: Path, bbox: tuple[float, float, float, float]) 
                     raise RuntimeError("MRDEM clip has unexpected dimensions")
             if source_identity(source) != identity:
                 raise RuntimeError("MRDEM source changed during preparation")
-            _ = temporary_manifest.write_text(json.dumps(signature, indent=2) + "\n")
+            _ = temporary_manifest.write_text(
+                json.dumps(
+                    {"signature": signature, "output_bytes": temporary.stat().st_size}, indent=2
+                )
+                + "\n"
+            )
             manifest.unlink(missing_ok=True)
             _ = temporary.replace(output)
             _ = temporary_manifest.replace(manifest)
