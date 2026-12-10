@@ -4,7 +4,8 @@ services:
       context: .
       dockerfile: Dockerfile.api
     environment:
-      DEM_PATH: /data/mosaic/canada_elv.vrt
+      MRDEM_PATH: /data/mrdem/quebec-dtm.tif
+      GDAL_CACHEMAX: "128"
       PORT: "8000"
       API_KEY: "${API_KEY:-dev-local-key}"
       ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:-*}"

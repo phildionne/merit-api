@@ -59,6 +59,7 @@ class SampledPointResponse(BaseModel):
 
 
 class SourceMetaResponse(BaseModel):
+    provider: Literal["mrdem"] = "mrdem"
     generated_at: datetime
     request_id: str
 

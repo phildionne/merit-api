@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from httpx2 import Response as HttpxResponse
 from rasterio.errors import RasterioIOError
 from rasterio.transform import from_origin
+from rasterio.warp import transform
 from rasterio.windows import Window
 
 from merit_api import app as app_module
@@ -38,6 +39,7 @@ def make_client() -> Callable[..., TestClient]:
 def _assert_envelope(payload: dict[str, object], total_points: int) -> None:
     assert payload["version"] == 1
     assert "source" in payload
+    assert payload["source"]["provider"] == "mrdem"
     assert "generated_at" in payload["source"]
     assert "request_id" in payload["source"]
     assert payload["source"]["generated_at"].endswith("Z")
@@ -114,68 +116,42 @@ def test_ready_returns_503_when_api_key_not_configured(
 
 
 @pytest.fixture
-def vrt_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
-    sources = (tmp_path / "west.tif", tmp_path / "east.tif")
-    pixel_size = 1 / 1200
-    for index, source in enumerate(sources):
-        with rasterio.open(
-            source,
-            "w",
-            driver="COG",
-            width=1,
-            height=1,
-            count=1,
-            dtype="int16",
-            crs="EPSG:4326",
-            transform=from_origin(-72 + index * pixel_size, 47, pixel_size, pixel_size),
-            compress="NONE",
-            blocksize=128,
-        ) as dst:
-            dst.write(np.array([[100 * (index + 1)]], dtype=np.int16), 1)
-    vrt = tmp_path / "dem.vrt"
-    source_xml = "".join(
-        f"""
-        <SimpleSource>
-            <SourceFilename relativeToVRT="1">{source.name}</SourceFilename>
-            <SourceBand>1</SourceBand>
-            <SourceProperties RasterXSize="1" RasterYSize="1" DataType="Int16"
-                BlockXSize="128" BlockYSize="128" />
-            <SrcRect xOff="0" yOff="0" xSize="1" ySize="1" />
-            <DstRect xOff="{index}" yOff="0" xSize="1" ySize="1" />
-        </SimpleSource>
-        """
-        for index, source in enumerate(sources)
-    )
-    _ = vrt.write_text(
-        f"""
-        <VRTDataset rasterXSize="2" rasterYSize="1">
-            <SRS>EPSG:4326</SRS>
-            <GeoTransform>-72,{pixel_size},0,47,0,{-pixel_size}</GeoTransform>
-            <VRTRasterBand dataType="Int16" band="1">
-                {source_xml}
-            </VRTRasterBand>
-        </VRTDataset>
-        """
-    )
-    monkeypatch.setattr(app_module.dem, "_DEM_PATH", str(vrt))
+def mrdem_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    source = tmp_path / "mrdem.tif"
+    with rasterio.open(
+        source,
+        "w",
+        driver="COG",
+        width=3,
+        height=3,
+        count=1,
+        dtype="float32",
+        crs="EPSG:3979",
+        transform=from_origin(1_700_000, 400_000, 30, 30),
+        nodata=-32767,
+        compress="NONE",
+        blocksize=128,
+    ) as dst:
+        dst.write(np.array([[100, 200, 300], [400, 500, 600], [700, 800, 900]], np.float32), 1)
+    monkeypatch.setattr(app_module.dem, "_DEM_PATH", str(source))
     monkeypatch.setattr(app_module.dem, "_dataset", None)
-    return sources
+    return source
 
 
 @pytest.mark.parametrize("failure", ["missing", "corrupt", "truncated"])
-def test_ready_rejects_vrt_with_invalid_source(
-    make_client: Callable[..., TestClient], vrt_sources: tuple[Path, Path], failure: str
+def test_ready_rejects_invalid_source(
+    make_client: Callable[..., TestClient], mrdem_source: Path, failure: str
 ) -> None:
     if failure == "corrupt":
-        _ = vrt_sources[1].write_bytes(b"not a raster")
+        _ = mrdem_source.write_bytes(b"not a raster")
     elif failure == "missing":
-        vrt_sources[1].unlink()
+        mrdem_source.unlink()
     else:
-        with rasterio.open(vrt_sources[1]) as source:
+        with rasterio.open(mrdem_source) as source:
             offset = int(source.get_tag_item("BLOCK_OFFSET_0_0", "TIFF", bidx=1))
-        with vrt_sources[1].open("r+b") as file:
+        with mrdem_source.open("r+b") as file:
             _ = file.truncate(offset)
-        with rasterio.open(vrt_sources[1]) as source:
+        with rasterio.open(mrdem_source) as source:
             assert source.count == 1
             with pytest.raises(RasterioIOError):
                 _ = source.read(1, window=Window.from_slices((0, 1), (0, 1)))
@@ -189,7 +165,6 @@ def test_ready_rejects_vrt_with_invalid_source(
             "checks": {"api_key": True, "dem": False},
         }
         assert app_module.dem._dataset is None
-        # A valid point in the intact source must not bypass dataset validation.
         elevation = client.post(
             "/elevations",
             headers={"X-API-Key": "test-api-key"},
@@ -198,8 +173,8 @@ def test_ready_rejects_vrt_with_invalid_source(
         _ = _assert_error(elevation, "not_ready", 503)
 
 
-def test_valid_vrt_is_ready_without_reopening_sources_and_samples_original_coordinate(
-    make_client: Callable[..., TestClient], vrt_sources: tuple[Path, Path]
+def test_valid_cog_is_ready_without_reopening_and_samples_neighborhood(
+    make_client: Callable[..., TestClient], mrdem_source: Path
 ) -> None:
     with (
         patch.object(rasterio, "open", wraps=rasterio.open) as open_dataset,
@@ -208,20 +183,55 @@ def test_valid_vrt_is_ready_without_reopening_sources_and_samples_original_coord
         first = client.get("/ready")
         assert first.status_code == 200
         assert first.json()["checks"] == {"api_key": True, "dem": True}
-        assert open_dataset.call_count == 3
-        assert {Path(call.args[0]) for call in open_dataset.call_args_list[1:]} == set(vrt_sources)
+        assert open_dataset.call_count == 1
+        assert Path(open_dataset.call_args.args[0]) == mrdem_source
         for _ in range(3):
             assert client.get("/ready").status_code == 200
-        assert open_dataset.call_count == 3
+        assert open_dataset.call_count == 1
+        projected = transform("EPSG:3979", "EPSG:4326", [1_700_045], [399_955])
+        lngs, lats = projected[0], projected[1]
         elevation = client.post(
             "/elevations",
             headers={"X-API-Key": "test-api-key"},
-            json=_elevations_request([_sample_point("east", -71.9991662, 46.9996)]),
+            json=_elevations_request([_sample_point("center", lngs[0], lats[0])]),
         )
         assert elevation.status_code == 200
         assert elevation.json()["data"]["points"] == [
-            {"id": "east", "elevation_m": 200.0, "status": "ok"},
+            {"id": "center", "elevation_m": 100.0, "status": "ok"},
         ]
+
+
+def test_ready_rejects_legacy_grid(
+    make_client: Callable[..., TestClient], mrdem_source: Path
+) -> None:
+    with rasterio.open(
+        mrdem_source,
+        "w",
+        driver="COG",
+        width=1,
+        height=1,
+        count=1,
+        dtype="float32",
+        crs="EPSG:4326",
+        transform=from_origin(-72, 47, 1 / 1200, 1 / 1200),
+        nodata=-9999,
+    ) as dst:
+        dst.write(np.array([[100]], np.float32), 1)
+    with make_client() as client:
+        assert client.get("/ready").status_code == 503
+
+
+@pytest.mark.parametrize(
+    "path", ["https://example.invalid/dem.tif", "/vsicurl/https://example.invalid/dem.tif"]
+)
+def test_ready_rejects_remote_source_without_opening(
+    make_client: Callable[..., TestClient], monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    monkeypatch.setattr(app_module.dem, "_DEM_PATH", path)
+    monkeypatch.setattr(app_module.dem, "_dataset", None)
+    with patch.object(rasterio, "open") as open_dataset, make_client() as client:
+        assert client.get("/ready").status_code == 503
+        open_dataset.assert_not_called()
 
 
 def test_post_elevations_requires_api_key(make_client: Callable[..., TestClient]) -> None:

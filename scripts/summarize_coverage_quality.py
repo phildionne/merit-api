@@ -6,17 +6,18 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+
+from rasterio.warp import transform_bounds
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src"
-DEFAULT_LOCAL_DEM_PATH = REPO_ROOT / "data" / "mosaic" / "canada_elv.vrt"
+DEFAULT_LOCAL_DEM_PATH = REPO_ROOT / "data" / "mrdem" / "quebec-dtm.tif"
 
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-if "DEM_PATH" not in os.environ and DEFAULT_LOCAL_DEM_PATH.exists():
-    os.environ["DEM_PATH"] = str(DEFAULT_LOCAL_DEM_PATH)
+if "MRDEM_PATH" not in os.environ and DEFAULT_LOCAL_DEM_PATH.exists():
+    os.environ["MRDEM_PATH"] = str(DEFAULT_LOCAL_DEM_PATH)
 
 from merit_api import dem
 from merit_api import profile as profile_module
@@ -41,17 +42,11 @@ class CoverageSummary:
             "point_count": self.point_count,
             "points_bbox": self.points_bbox,
             "dem_bounds": self.dem_bounds,
+            "bounds_crs": "EPSG:4326",
             "points_within_dem_bounds": self.points_within_dem_bounds,
             "quality": self.quality,
             "narrative": self.narrative,
         }
-
-
-class BoundsLike(Protocol):
-    left: float
-    bottom: float
-    right: float
-    top: float
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -84,33 +79,16 @@ def _bbox(points: Sequence[tuple[str, float, float]]) -> dict[str, float]:
     }
 
 
-def _bounds_to_dict(bounds: BoundsLike) -> dict[str, float]:
-    return {
-        "left": float(bounds.left),
-        "bottom": float(bounds.bottom),
-        "right": float(bounds.right),
-        "top": float(bounds.top),
-    }
-
-
-def _is_within_bounds(points_bbox: dict[str, float], dem_bounds: dict[str, float]) -> bool:
-    return (
-        points_bbox["left"] >= dem_bounds["left"]
-        and points_bbox["right"] <= dem_bounds["right"]
-        and points_bbox["bottom"] >= dem_bounds["bottom"]
-        and points_bbox["top"] <= dem_bounds["top"]
-    )
-
-
 def build_summary(input_path: Path) -> CoverageSummary:
     points = _load_request_points(input_path)
     ds = dem._open_dataset()
 
     points_bbox = _bbox(points)
-    dem_bounds = _bounds_to_dict(ds.bounds)
-    within_bounds = _is_within_bounds(points_bbox, dem_bounds)
+    bounds = transform_bounds(ds.crs, "EPSG:4326", *ds.bounds)
+    dem_bounds = dict(zip(("left", "bottom", "right", "top"), bounds))
     sampled = dem.sample_points([(lat, lng) for _, lng, lat in points])
     quality = profile_module.build_quality([result["status"] for result in sampled])
+    within_bounds = quality["out_of_coverage"] == 0
 
     narrative = [
         f"The input contains {len(points)} explicit API points.",
@@ -125,7 +103,7 @@ def build_summary(input_path: Path) -> CoverageSummary:
 
     return CoverageSummary(
         input_path=str(input_path),
-        dem_path=str(getattr(ds, "name", os.environ.get("DEM_PATH", ""))),
+        dem_path=str(getattr(ds, "name", os.environ.get("MRDEM_PATH", ""))),
         point_count=len(points),
         points_bbox=points_bbox,
         dem_bounds=dem_bounds,

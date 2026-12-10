@@ -19,7 +19,7 @@ from rasterio.io import DatasetReader
 
 from merit_api import dem
 
-DEFAULT_DEM = Path(__file__).resolve().parents[1] / "data" / "mosaic" / "canada_elv.vrt"
+DEFAULT_DEM = Path(__file__).resolve().parents[1] / "data" / "mrdem" / "quebec-dtm.tif"
 SIZES = (1, 8, 16, 32, 64, 128, 1000, 5000)
 
 

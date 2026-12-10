@@ -5,7 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import rasterio
 from pydantic import ValidationError
+from rasterio.warp import transform_bounds
 
 from merit_api import dem
 from merit_api.profile import build_quality
@@ -54,8 +56,9 @@ def test_build_summary_aggregates_statuses_for_exact_request_points(
         }
     )
     fake_dataset = SimpleNamespace(
-        name="/tmp/fake-dem.vrt",
-        bounds=SimpleNamespace(left=-180, bottom=-90, right=180, top=90),
+        name="/tmp/fake-dem.tif",
+        crs=rasterio.crs.CRS.from_epsg(3979),
+        bounds=transform_bounds("EPSG:4326", "EPSG:3979", -72, 46, -70, 48),
     )
 
     with (
@@ -73,6 +76,8 @@ def test_build_summary_aggregates_statuses_for_exact_request_points(
 
     assert summary.point_count == 2
     assert summary.points_within_dem_bounds is True
+    assert summary.dem_bounds["left"] < -71.2 < summary.dem_bounds["right"]
+    assert summary.to_dict()["bounds_crs"] == "EPSG:4326"
     assert summary.quality["total"] == 2
     assert summary.quality["ok"] == 1
     assert summary.quality["nodata"] == 1
@@ -95,8 +100,9 @@ def test_quality_matches_api_helper_output(write_payload: WritePayloadFn) -> Non
         }
     )
     fake_dataset = SimpleNamespace(
-        name="/tmp/fake-dem.vrt",
-        bounds=SimpleNamespace(left=-180, bottom=-90, right=180, top=90),
+        name="/tmp/fake-dem.tif",
+        crs="EPSG:4326",
+        bounds=(-180, -90, 180, 90),
     )
 
     with (
@@ -110,6 +116,7 @@ def test_quality_matches_api_helper_output(write_payload: WritePayloadFn) -> Non
         summary = summary_module.build_summary(input_path)
 
     assert summary.quality == expected
+    assert summary.points_within_dem_bounds is False
 
 
 def test_build_summary_preserves_duplicate_coordinate_points_as_requested(
@@ -124,8 +131,9 @@ def test_build_summary_preserves_duplicate_coordinate_points_as_requested(
         }
     )
     fake_dataset = SimpleNamespace(
-        name="/tmp/fake-dem.vrt",
-        bounds=SimpleNamespace(left=-180, bottom=-90, right=180, top=90),
+        name="/tmp/fake-dem.tif",
+        crs="EPSG:4326",
+        bounds=(-180, -90, 180, 90),
     )
 
     with (
