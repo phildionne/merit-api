@@ -15,5 +15,6 @@ data/
 .uv-cache/
 tests/
 viewer/
-scripts/
+scripts/*
+!scripts/prepare_mrdem.py
 docker-compose.yml

@@ -1,70 +1,80 @@
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from affine import Affine
-from numpy.typing import NDArray
+import rasterio
 from rasterio.transform import from_origin
+from rasterio.warp import transform
 from rasterio.windows import Window
 
 from merit_api import dem
 
-
-class FakeDataset:
-    bounds: tuple[float, float, float, float]
-    nodata: float
-    transform: Affine
-    _sample_values: list[list[float]]
-    width: int = 432000
-    height: int = 216000
-    dtypes: tuple[str] = ("float64",)
-
-    def __init__(self, sample_values: list[list[float]], *, nodata: float = -9999.0) -> None:
-        self.bounds = (-180.0, -90.0, 180.0, 90.0)
-        self.transform = from_origin(-180.0, 90.0, 1 / 1200, 1 / 1200)
-        self.nodata = nodata
-        self._sample_values = sample_values
-        self.read_calls: list[Window] = []
-
-    def read(self, band: int, *, window: Window) -> NDArray[np.float64]:
-        assert band == 1
-        self.read_calls.append(window)
-        return np.array([self._sample_values[len(self.read_calls) - 1]])
+WEST, NORTH = 1_700_000, 400_000
 
 
-def test_sample_points_dedupes_pixels_and_preserves_order() -> None:
-    dataset = FakeDataset([[11.0], [22.0]])
-    points = [
-        (45.123454, -71.123454),
-        (45.123495, -71.123495),
-        (45.9996, -71.9996),
-    ]
-
-    with patch.object(dem, "_open_dataset", return_value=dataset):
-        results = dem.sample_points(points)
-
-    assert dataset.read_calls == [
-        Window.from_slices((53851, 53852), (130651, 130652)),
-        Window.from_slices((52800, 52801), (129600, 129601)),
-    ]
-    assert results == [
-        {"elevation_m": 11.0, "status": "ok"},
-        {"elevation_m": 11.0, "status": "ok"},
-        {"elevation_m": 22.0, "status": "ok"},
-    ]
+def _point(row: int, col: int, offset: float = 0.5) -> tuple[float, float]:
+    projected = transform(
+        dem.MRDEM_CRS, "EPSG:4326", [WEST + (col + offset) * 30], [NORTH - (row + offset) * 30]
+    )
+    return projected[1][0], projected[0][0]
 
 
-def test_sample_points_skips_out_of_coverage_and_preserves_nodata() -> None:
-    dataset = FakeDataset([[-9999.0]])
-    points = [
-        (95.0, 0.0),
-        (44.9996, -70.9996),
-    ]
+def test_sample_points_dedupes_pixels_and_preserves_order(tmp_path: Path) -> None:
+    with rasterio.open(
+        tmp_path / "dem.tif",
+        "w+",
+        driver="GTiff",
+        width=8,
+        height=8,
+        count=1,
+        dtype="float32",
+        nodata=-32767,
+        crs=dem.MRDEM_CRS,
+        transform=from_origin(WEST, NORTH, 30, 30),
+    ) as dataset:
+        data = np.full((8, 8), 100, dtype=np.float32)
+        data[1, 1] = 11
+        data[4, 5] = 22
+        dataset.write(data, 1)
+        points = [_point(2, 2), _point(2, 2, 0.7), _point(5, 6)]
+        with (
+            patch.object(dem, "_open_dataset", return_value=dataset),
+            patch.object(dataset, "read", wraps=dataset.read) as read,
+        ):
+            results = dem.sample_points(points)
+        assert [call.kwargs["window"] for call in read.call_args_list] == [
+            Window.from_slices((1, 4), (1, 4)),
+            Window.from_slices((4, 7), (5, 8)),
+        ]
+        assert results == [
+            {"elevation_m": 11.0, "status": "ok"},
+            {"elevation_m": 11.0, "status": "ok"},
+            {"elevation_m": 22.0, "status": "ok"},
+        ]
 
-    with patch.object(dem, "_open_dataset", return_value=dataset):
-        results = dem.sample_points(points)
 
-    assert dataset.read_calls == [Window.from_slices((54000, 54001), (130800, 130801))]
-    assert results == [
-        {"elevation_m": None, "status": "out_of_coverage"},
-        {"elevation_m": None, "status": "nodata"},
-    ]
+def test_sample_points_uses_only_finite_valid_cells_and_clips_edges(tmp_path: Path) -> None:
+    with rasterio.open(
+        tmp_path / "dem.tif",
+        "w+",
+        driver="GTiff",
+        width=6,
+        height=6,
+        count=1,
+        dtype="float32",
+        nodata=-32767,
+        crs=dem.MRDEM_CRS,
+        transform=from_origin(WEST, NORTH, 30, 30),
+    ) as dataset:
+        data = np.full((6, 6), -32767, dtype=np.float32)
+        data[0, 1] = np.nan
+        data[1, 0] = -5
+        data[0, 5] = -100
+        dataset.write(data, 1)
+        with patch.object(dem, "_open_dataset", return_value=dataset):
+            results = dem.sample_points([_point(0, 0), _point(3, 3), _point(-1, 0)])
+        assert results == [
+            {"elevation_m": -5.0, "status": "ok"},
+            {"elevation_m": None, "status": "nodata"},
+            {"elevation_m": None, "status": "out_of_coverage"},
+        ]

@@ -10,13 +10,13 @@ from typing import Protocol
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src"
-DEFAULT_LOCAL_DEM_PATH = REPO_ROOT / "data" / "mosaic" / "canada_elv.vrt"
+DEFAULT_LOCAL_DEM_PATH = REPO_ROOT / "data" / "mrdem" / "quebec-dtm.tif"
 
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-if "DEM_PATH" not in os.environ and DEFAULT_LOCAL_DEM_PATH.exists():
-    os.environ["DEM_PATH"] = str(DEFAULT_LOCAL_DEM_PATH)
+if "MRDEM_PATH" not in os.environ and DEFAULT_LOCAL_DEM_PATH.exists():
+    os.environ["MRDEM_PATH"] = str(DEFAULT_LOCAL_DEM_PATH)
 
 from merit_api import dem
 from merit_api import profile as profile_module
@@ -125,7 +125,7 @@ def build_summary(input_path: Path) -> CoverageSummary:
 
     return CoverageSummary(
         input_path=str(input_path),
-        dem_path=str(getattr(ds, "name", os.environ.get("DEM_PATH", ""))),
+        dem_path=str(getattr(ds, "name", os.environ.get("MRDEM_PATH", ""))),
         point_count=len(points),
         points_bbox=points_bbox,
         dem_bounds=dem_bounds,

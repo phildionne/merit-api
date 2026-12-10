@@ -10,6 +10,7 @@ import pytest
 import rasterio
 from rasterio.io import DatasetReader
 from rasterio.transform import from_origin
+from rasterio.warp import transform
 
 from merit_api import dem
 
@@ -82,6 +83,23 @@ def _sample_windowed(
     return dem._read_windows(ds, len(coords), rows, cols, dem._window_groups(ds, rows, cols))
 
 
+def _reference(ds: DatasetReader, coords: list[tuple[float, float]]) -> list[float]:
+    data = ds.read(1, masked=True).astype(np.float64).filled(np.inf)
+    data[~np.isfinite(data)] = np.inf
+    projected = transform(
+        "EPSG:4326", ds.crs, [lng for _, lng in coords], [lat for lat, _ in coords]
+    )
+    xs, ys = projected[0], projected[1]
+    results: list[float] = []
+    for x, y in zip(xs, ys):
+        row, col = ds.index(x, y)
+        if 0 <= row < ds.height and 0 <= col < ds.width:
+            results.append(float(data[max(0, row - 1) : row + 2, max(0, col - 1) : col + 2].min()))
+        else:
+            results.append(float("inf"))
+    return results
+
+
 @pytest.mark.parametrize(
     "points",
     [
@@ -96,7 +114,7 @@ def test_windowed_matches_pointwise_sampling(
     points: list[tuple[float, float]],
 ) -> None:
     rows, cols = dem._pixel_indexes(dataset, points)
-    reference = [sample[0] for sample in dataset.sample([(lng, lat) for lat, lng in points])]
+    reference = _reference(dataset, points)
     pointwise = dem._sample_pointwise(dataset, rows, cols)
     windowed = _sample_windowed(dataset, points)
 
@@ -115,7 +133,7 @@ def test_windowed_matches_pointwise_for_other_nodata_and_dtypes(
     coords = _edges() + _nodata() + _clustered(random.Random(3), 100)
     with rasterio.open(_write_dem(tmp_path / "dem.tif", nodata=nodata, dtype=dtype)) as ds:
         rows, cols = dem._pixel_indexes(ds, coords)
-        reference = [sample[0] for sample in ds.sample([(lng, lat) for lat, lng in coords])]
+        reference = _reference(ds, coords)
         pointwise = dem._sample_pointwise(ds, rows, cols)
         windowed = _sample_windowed(ds, coords)
 
@@ -172,17 +190,14 @@ def test_sample_points_uses_original_pixels_and_reads_each_pixel_once(
     dataset: DatasetReader,
     windowed: bool,
 ) -> None:
-    boundary = WEST + PIXEL
+    boundary = WEST + 2 * PIXEL
     points = [
         (NORTH - PIXEL / 2, boundary - 1e-6),
         (NORTH - PIXEL / 2, boundary + 1e-6),
         (NORTH - PIXEL / 2, boundary + PIXEL / 2),
         (NORTH - PIXEL / 2, boundary - 1e-6),
     ]
-    expected = [
-        {"elevation_m": float(sample[0]), "status": "ok"}
-        for sample in dataset.sample([(lng, lat) for lat, lng in points])
-    ]
+    expected = [{"elevation_m": sample, "status": "ok"} for sample in _reference(dataset, points)]
     assert expected[0] != expected[1]
     assert expected[1] == expected[2]
     assert expected[0] == expected[3]
@@ -208,25 +223,38 @@ def test_sample_points_uses_pointwise_path_for_small_and_sparse_batches(
     with (
         patch.object(dem, "_open_dataset", return_value=dataset),
         patch.object(dem, "_WINDOW_SIZE_PX", 8),
-        patch.object(dem, "_read_windows", wraps=dem._read_windows) as read_windows,
+        patch.object(dem, "_sample_pointwise", wraps=dem._sample_pointwise) as pointwise,
     ):
         _ = dem.sample_points(small)
         _ = dem.sample_points(sparse)
-        assert read_windows.call_count == 0
+        assert pointwise.call_count == 2
         _ = dem.sample_points(dense)
-        assert read_windows.call_count == 1
+        assert pointwise.call_count == 2
 
 
 def test_parallel_batches_match_serial_reference(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(dem, "_DEM_PATH", str(_write_dem(tmp_path / "dem.tif")))
+    from rasterio.shutil import copy
+
+    source = tmp_path / "source.tif"
+    projected = tmp_path / "dem.tif"
+    _ = _write_dem(source)
+    with rasterio.open(source, "r+") as ds:
+        ds.crs = dem.MRDEM_CRS
+        ds.transform = from_origin(1_600_000, 500_000, 30, 30)
+    copy(source, projected, driver="COG")
+    monkeypatch.setattr(dem, "_DEM_PATH", str(projected))
     monkeypatch.setattr(dem, "_dataset", None)
     rng = random.Random(8)
-    batches = [
-        _clustered(rng, 250) if idx % 2 else _scattered(rng, 250) + _nodata() for idx in range(16)
-    ]
+    batches: list[list[tuple[float, float]]] = []
+    with rasterio.open(projected) as ds:
+        for _ in range(16):
+            xs = [rng.uniform(ds.bounds.left, ds.bounds.right) for _ in range(250)]
+            ys = [rng.uniform(ds.bounds.bottom, ds.bounds.top) for _ in range(250)]
+            geographic = transform(ds.crs, "EPSG:4326", xs, ys)
+            batches.append(list(zip(geographic[1], geographic[0])))
     try:
         serial = [dem.sample_points(batch) for batch in batches]
         dem.close_dataset()
@@ -259,6 +287,7 @@ def test_open_dataset_opens_once_under_concurrency_and_closes(
         return FakeReader()
 
     monkeypatch.setattr(rasterio, "open", fake_open)
+    monkeypatch.setattr(dem, "validate_source", lambda _: None)
     barrier = threading.Barrier(8)
 
     def open_after_barrier(_: int) -> object:

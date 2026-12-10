@@ -1,10 +1,26 @@
 # MERIT-API
 
-River elevation pipeline based on the MERIT hydro dataset.
+River elevation API backed by [NRCan CanElevation MRDEM-30 DTM](https://datacube.services.geo.ca/pgstac/api/collections/mrdem-30) (OGL-Canada), using the native 30 m Canada Atlas Lambert grid (EPSG:3979) and elevations in metres relative to CGVD2013. The service name and HTTP contract remain unchanged.
 
-This is an end-to-end workflow to **manually download MERIT-Hydro data**, preprocess it locally with GDAL into **COGs + VRT mosaics**, and run a **FastAPI service** to query elevations by latitude/longitude.
+The API queries a local Québec-area Cloud Optimized GeoTIFF (COG), taking the minimum valid elevation among the containing cell and its eight neighbors. There are no request-time calls to NRCan.
 
 ## Quickstart: Data
+
+Install GDAL (`gdal_translate`) and the pinned Python dependencies:
+
+```bash
+brew install gdal
+mise exec -- make sync
+mise exec -- uv run python scripts/prepare_mrdem.py --output data/mrdem/quebec-dtm.tif
+```
+
+The preparation script accesses the national DTM COG via GDAL HTTP range reads, clips the projected bounding rectangle of the Québec-area bbox (longitude -82 to -51, latitude 43 to 63), and adds a one-cell halo for neighborhood sampling. It does not reproject, resample, or change the vertical datum. The output is a lossless, native-grid BigTIFF COG with no overviews. Allow space for the compressed output and, if replacing an existing clip, the old file as well.
+
+Use `--bbox WEST SOUTH EAST NORTH` to change coverage. A source-identity (ETag, length, last-modified), bounds, and creation-options manifest invalidates stale clips. Valid unchanged clips are reused; failures retain the old clip. Restart the API after replacing a clip so it opens the new local file. `--source` also supports a local raster for testing.
+
+## Legacy MERIT data preparation (overlay workflow and rollback only)
+
+The following manual MERIT workflow remains for the existing Terracotta overlay tooling; the elevation API no longer reads its products.
 
 ### 1. Install GDAL locally
 
@@ -150,12 +166,12 @@ API Endpoints:
 - **GET `/health`** is liveness-only and always returns HTTP 200 with `{ "ok": true, "status": "alive" }`. Docker `HEALTHCHECK` probes this endpoint.
 - **GET `/ready`** is readiness and returns:
   - HTTP 200 with `{ "ok": true, "status": "ready", "checks": { "api_key": true, "dem": true } }` when the service is ready.
-  - HTTP 503 with `{ "ok": false, "status": "not_ready", "checks": ... }` when API key or DEM prerequisites are missing. At VRT initialization, the DEM check opens every referenced source and reads a 1×1 band-1 window from each; it does not verify every raster block or reopen sources on subsequent successful readiness checks.
+  - HTTP 503 with `{ "ok": false, "status": "not_ready", "checks": ... }` when API key or DEM prerequisites are missing. At initialization, the DEM check validates the local single-band 30 m EPSG:3979 COG and reads a 1×1 band-1 window; it does not verify every block or reopen the file on subsequent successful readiness checks.
 - **POST `/elevations`**:
   - Accepts a JSON body containing `points`.
   - Each point must include a unique string `id` plus GeoJSON-style `coordinates` in `[lng, lat]` order.
   - Rejects request bodies larger than `MAX_REQUEST_BODY_BYTES` (default `2000000`) with HTTP 413 and `error.code="payload_too_large"`.
-  - Returns the original `id` alongside `elevation_m` and `status`; coordinates in the same raster pixel are sampled once internally and reused, without rounding coordinates.
+  - Returns the original `id` alongside `elevation_m` and `status`; coordinates are transformed from WGS84 into the native grid. The minimum finite, non-nodata value of the containing cell and its eight neighbors is sampled once per unique pixel. Neighborhoods are clipped at raster edges; a neighborhood with no valid cells returns `nodata`.
   - Preserves point order in the response.
   - Aggregates `quality` from the returned point statuses.
   - Out-of-coverage points return `status: "out_of_coverage"` and `elevation_m: null` in the payload (HTTP 200).
@@ -243,100 +259,46 @@ railway logs --service merit-api --lines 100 --json
 
 The API emits structured JSON logs to `stdout`/`stderr` so Railway can index custom fields. The canonical fields are `level`, `message`, `request_id`, `event`, `path`, `status_code`, and `duration_ms`, which makes filters like `@level:error`, `@event:request_completed`, and `@request_id:<id>` usable in Railway Observability.
 
-### 4. Build the Railway import tarball
+### 4. Prepare MRDEM directly on the Railway volume
 
-Package only the files the API needs on the persistent volume. The production VRT expects the canonical layout below inside the mounted volume:
-
-- `data/mosaic/canada_elv.vrt`
-- `data/canada/elv/cog/*.tif`
+After deploying the image, run the included preparation script inside the service:
 
 ```bash
-tar \
-  --exclude='.DS_Store' \
-  --exclude='._*' \
-  -czf /tmp/merit-api-data.tar.gz \
-  -C data \
-  mosaic/canada_elv.vrt \
-  canada/elv/cog
+railway ssh --service merit-api 'python /app/scripts/prepare_mrdem.py'
 ```
 
-This archive is extracted into `/data` by `scripts/railway_import_data.sh`, so the tarball should contain:
+This writes `/data/mrdem/quebec-dtm.tif` and its manifest on the existing `merit-api-storage` volume. The national COG is not downloaded to the Mac or transferred as an archive. Keep the old MERIT files only as space permits; verify an independent rollback copy before deleting anything. `/health` remains live during preparation so the container can be reached through Railway SSH; `/ready` returns 503 until the new clip is usable.
 
-- `mosaic/canada_elv.vrt`
-- `canada/elv/cog/*.tif`
+### 5. Verify the deployment end to end
 
-You can inspect the archive before upload:
-
-```bash
-tar -tzf /tmp/merit-api-data.tar.gz | sed -n '1,40p'
-```
-
-### 5. Upload the tarball somewhere Railway can fetch over HTTPS
-
-`scripts/railway_import_data.sh` downloads the archive from inside Railway using either:
-
-- `ARCHIVE_URL` for a single `.tar.gz`
-- `ARCHIVE_PART_URLS` for split archive parts
-
-Upload `/tmp/merit-api-data.tar.gz` to any HTTPS-accessible object store or file host that Railway can reach, then copy the signed/public URL.
-
-### 6. Import the data into the Railway volume
-
-Run the import from this repo after the service is linked:
-
-```bash
-ARCHIVE_URL='https://example.com/merit-api-data.tar.gz' \
-  ./scripts/railway_import_data.sh
-```
-
-For large split archives:
-
-```bash
-ARCHIVE_PART_URLS='https://example.com/part-aa https://example.com/part-ab' \
-  ./scripts/railway_import_data.sh
-```
-
-The importer:
-
-- checks archive reachability from Railway
-- downloads the archive inside Railway
-- extracts it into `/data`
-- preserves the `mosaic/` and `canada/` paths expected by the API
-
-### 7. Verify the deployment end to end
-
-Check service state and recent logs:
-
-```bash
-railway service status --service merit-api --json
-railway logs --service merit-api --lines 200 --json
-```
+Check service state and recent logs, `/ready`, and authenticated `/elevations` at known points. Keep one API worker and the GDAL cache bounded to 128 MiB.
 
 ### Configuration
 
 Primary environment variables:
 
 - `API_KEY`: shared secret for `X-API-Key`; required for successful `/elevations` requests and for `/ready` to return HTTP 200
-- `DEM_PATH` (default `/data/mosaic/canada_elv.vrt`): path to the elevation VRT mosaic
+- `MRDEM_PATH` (default `/data/mrdem/quebec-dtm.tif`): path to the local MRDEM COG. The old `DEM_PATH` setting is ignored.
 
 Optional:
 
 - `ALLOWED_ORIGINS` (default `*`): comma-separated list of origins for CORS
 - `MAX_REQUEST_BODY_BYTES` (default `2000000`): maximum HTTP request body size accepted by the API
 - `PORT` (default `8000` in the container): bind port used by gunicorn and the container health check
-- `WEB_CONCURRENCY` (default `1`): gunicorn worker count
+- `WEB_CONCURRENCY` (default `1`): gunicorn worker count; keep at one for Railway
+- `GDAL_CACHEMAX` (default `128` in Docker): block cache size in MiB
 - `LOG_LEVEL` (default `info`)
 - `MERIT_TRUST_X_REQUEST_ID` (default `true`): when enabled, echoes a caller-supplied `X-Request-ID`; otherwise generates a new request ID
 - `MERIT_ENABLE_DOCS` (default `true`): enables FastAPI `/docs`, `/redoc`, and `/openapi.json`
 
-Import script variables:
+Legacy archive import variables (overlay workflow and rollback only):
 
 - `ARCHIVE_URL`: HTTPS URL for a single `.tar.gz` archive to import into Railway
 - `ARCHIVE_PART_URLS`: space-separated HTTPS URLs for split archive parts; use this instead of `ARCHIVE_URL`
 - `DEST` (default `/data`): extraction destination inside the Railway volume
 - `ARCHIVE_PATH` (default `/tmp/data.tar.gz`): temporary archive path inside the Railway container
 
-Processing script overrides:
+Legacy MERIT processing script overrides:
 
 - `BBOX_MIN_LON`, `BBOX_MIN_LAT`, `BBOX_MAX_LON`, `BBOX_MAX_LAT`: override the default Quebec-focused clip bbox used by `scripts/unpack_and_discover.sh` and `scripts/clip_quebec.sh`
 - `PARALLEL` (default `4`): number of parallel clip jobs used by `scripts/clip_quebec.sh`
@@ -467,19 +429,19 @@ docker compose up --build terracotta
 
 - If `gdalinfo` or `gdalwarp` fail with projection errors, ensure GDAL is installed with PROJ data and environment variables are set properly for your system.
 
-### Nodata / empty clips
+### Legacy MERIT nodata / empty clips
 
 If a clipped raster is fully nodata, it is deleted automatically. This can happen if your bbox does not intersect a tile.
 
-### VRT references missing files
+### Legacy MERIT VRT references missing files
 
-The VRT references the COG file paths at build time. If you move or delete COGs, or the API runs in Docker with `/data` mounted, rebuild the VRT using:
+The VRT references the COG file paths at build time. If you move or delete COGs, or an overlay server runs in Docker with `/data` mounted, rebuild the VRT using:
 
 ```bash
 ./scripts/build_vrt.sh
 ```
 
-## Data size & storage
+## Legacy MERIT data size & storage
 
 MERIT-Hydro tiles can be large. The workflow stores:
 
@@ -488,7 +450,7 @@ MERIT-Hydro tiles can be large. The workflow stores:
 - Clipped tiles
 - COGs
 
-After you validate your VRTs and API, you can consider deleting intermediate clips to save space, keeping only:
+After you validate your legacy VRTs, you can consider deleting intermediate clips to save space, keeping only:
 
 - `data/canada/elv/cog/`
 - `data/mosaic/canada_elv.vrt`
@@ -507,20 +469,15 @@ It removes:
 
 ## Sampling performance
 
-`POST /elevations` maps original coordinates to raster pixels and deduplicates by pixel. Batches of at least 32 unique in-bounds pixels whose occupied 128×128 pixel buckets hold at least 2 points on average read band 1 once per occupied bucket (the smallest rectangle covering its points) and scatter values back in input order. Smaller or sparser batches read one 1×1 window per unique pixel. Both paths return identical values, including nodata and edge pixels.
+`POST /elevations` maps original WGS84 coordinates to native MRDEM pixels and deduplicates by pixel. Dense batches read the smallest rectangle covering each occupied 128×128 pixel bucket, including a one-cell halo, and scatter the 3×3 neighborhood minima back in input order. Smaller or sparser batches read a clipped 3×3 window per unique pixel. Both paths ignore nodata and nonfinite cells and return identical values, including raster-edge behavior.
 
-On the local mosaic the two strategies were close for a 16-point line; by 32 points, the windowed read took 0.26 ms versus 0.42 ms pointwise. Scattered batches that averaged fewer than two points per bucket sometimes slowed down, so the sampler keeps the pointwise path for those too. To repeat the comparison:
+To compare paths on a local clip:
 
 ```bash
-uv run python scripts/benchmark_sampling.py data/mosaic/canada_elv.vrt
+mise exec -- uv run python scripts/benchmark_sampling.py data/mrdem/quebec-dtm.tif
 ```
 
-Each worker opens the DEM once, under a lock, with `rasterio.open(..., thread_safe=True)`, so concurrent requests in one worker can read it safely; the reader is closed at shutdown.
-
-## Next steps
-
-- Build a tile index to route queries to a single COG instead of a VRT for faster I/O.
-- Swap MERIT-Hydro for higher-resolution HRDEM tiles where available.
+Each worker opens the COG once, under a lock, with `rasterio.open(..., thread_safe=True)`, so concurrent requests in one worker can read it safely; the reader is closed at shutdown.
 
 ## Dependency maintenance
 

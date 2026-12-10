@@ -9,11 +9,13 @@ from numpy.typing import NDArray
 from rasterio.errors import RasterioIOError
 from rasterio.io import DatasetReader
 from rasterio.transform import rowcol
+from rasterio.warp import transform
 from rasterio.windows import Window
 
 from .logging import get_logger
 
-_DEM_PATH = os.getenv("DEM_PATH", "/data/mosaic/canada_elv.vrt")
+_DEM_PATH = os.getenv("MRDEM_PATH", "/data/mrdem/quebec-dtm.tif")
+MRDEM_CRS = rasterio.crs.CRS.from_epsg(3979)
 
 # Windowed sampling groups pixels into buckets of this many rows and columns and reads the
 # smallest rectangle covering each occupied bucket once.
@@ -36,18 +38,25 @@ class SamplePointResult(TypedDict):
     status: Literal["ok", "nodata", "out_of_coverage"]
 
 
-def _validate_sources(dataset: DatasetReader) -> None:
-    if dataset.driver != "VRT":
-        return
-    sources = [path for path in dataset.files if path != dataset.name]
-    if not sources:
-        raise RasterioIOError("DEM VRT has no sources")
-    window = Window.from_slices((0, 1), (0, 1))
-    for path in sources:
-        with rasterio.open(path) as source:
-            if source.count < 1:
-                raise RasterioIOError(f"DEM source has no raster bands: {path}")
-            _ = source.read(1, window=window)
+def validate_grid(dataset: DatasetReader) -> None:
+    if (
+        dataset.driver != "GTiff"
+        or dataset.crs != MRDEM_CRS
+        or dataset.count != 1
+        or dataset.nodata is None
+        or dataset.transform.a != 30
+        or dataset.transform.e != -30
+        or dataset.transform.b != 0
+        or dataset.transform.d != 0
+    ):
+        raise RasterioIOError("Expected a single-band 30 m MRDEM DTM (EPSG:3979)")
+
+
+def validate_source(dataset: DatasetReader) -> None:
+    validate_grid(dataset)
+    if dataset.tags(ns="IMAGE_STRUCTURE").get("LAYOUT") != "COG":
+        raise RasterioIOError("Expected an MRDEM Cloud Optimized GeoTIFF")
+    _ = dataset.read(1, window=Window.from_slices((0, 1), (0, 1)))
 
 
 def _open_dataset() -> DatasetReader:
@@ -65,7 +74,7 @@ def _open_dataset() -> DatasetReader:
             )
             dataset = rasterio.open(_DEM_PATH, thread_safe=True)
             try:
-                _validate_sources(dataset)
+                validate_source(dataset)
             except Exception:
                 dataset.close()
                 raise
@@ -94,48 +103,13 @@ def close_dataset() -> None:
         )
 
 
-def _in_bounds(
-    bounds: Sequence[float],
-    lat: float,
-    lng: float,
-) -> bool:
-    left, bottom, right, top = bounds
-    return left <= lng <= right and bottom <= lat <= top
-
-
-def _sample_to_result(elev: float | None, nodata: bool) -> SamplePointResult:
-    if nodata:
-        return {
-            "elevation_m": None,
-            "status": "nodata",
-        }
-    return {
-        "elevation_m": elev,
-        "status": "ok",
-    }
-
-
-def _sample_value_to_tuple(
-    raw_value: float,
-    nodata_value: float | None,
-) -> tuple[float | None, bool]:
-    if nodata_value is not None and raw_value == nodata_value:
-        return None, True
-    return float(raw_value), False
-
-
 def _sample_pointwise(
     ds: DatasetReader,
     rows: NDArray[np.int64],
     cols: NDArray[np.int64],
 ) -> list[float]:
-    values = np.full(len(rows), ds.nodata or 0, dtype=ds.dtypes[0])
-    height, width = ds.height, ds.width
-    for idx, (row, col) in enumerate(zip(rows, cols)):
-        if 0 <= row < height and 0 <= col < width:
-            window = Window.from_slices((int(row), int(row) + 1), (int(col), int(col) + 1))
-            values[idx] = ds.read(1, window=window)[0, 0]
-    return list(values)
+    inside = np.flatnonzero((rows >= 0) & (rows < ds.height) & (cols >= 0) & (cols < ds.width))
+    return _read_windows(ds, len(rows), rows, cols, [inside[i : i + 1] for i in range(len(inside))])
 
 
 def _pixel_indexes(
@@ -144,16 +118,24 @@ def _pixel_indexes(
 ) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
     rows: list[NDArray[np.int64]] = []
     cols: list[NDArray[np.int64]] = []
-    # Same 256-coordinate chunks as rasterio.sample, so pixel indexes match it bit for bit.
+    left, bottom, right, top = ds.bounds
     for start in range(0, len(coords), _ROWCOL_CHUNK):
         chunk = coords[start : start + _ROWCOL_CHUNK]
-        chunk_rows, chunk_cols = rowcol(
-            ds.transform,
+        projected = transform(
+            "EPSG:4326",
+            ds.crs,
             [lng for _, lng in chunk],
             [lat for lat, _ in chunk],
         )
-        rows.append(np.asarray(chunk_rows, dtype=np.int64))
-        cols.append(np.asarray(chunk_cols, dtype=np.int64))
+        xs, ys = np.asarray(projected[0]), np.asarray(projected[1])
+        valid = (xs >= left) & (xs < right) & (ys > bottom) & (ys <= top)
+        chunk_rows, chunk_cols = rowcol(
+            ds.transform,
+            np.where(valid, xs, 0),
+            np.where(valid, ys, 0),
+        )
+        rows.append(np.where(valid, chunk_rows, -1).astype(np.int64))
+        cols.append(np.where(valid, chunk_cols, -1).astype(np.int64))
     return np.concatenate(rows), np.concatenate(cols)
 
 
@@ -191,19 +173,25 @@ def _read_windows(
     cols: NDArray[np.int64],
     groups: list[NDArray[np.intp]],
 ) -> list[float]:
-    # Pixels outside the raster get the same fill value rasterio.sample yields for them.
-    values = np.full(count, ds.nodata or 0, dtype=ds.dtypes[0])
+    values = np.full(count, np.inf)
     for members in groups:
         member_rows = rows[members]
         member_cols = cols[members]
-        row_off = int(member_rows.min())
-        col_off = int(member_cols.min())
+        row_off = max(0, int(member_rows.min()) - 1)
+        col_off = max(0, int(member_cols.min()) - 1)
+        row_stop = min(ds.height, int(member_rows.max()) + 2)
+        col_stop = min(ds.width, int(member_cols.max()) + 2)
         window = Window.from_slices(
-            (row_off, int(member_rows.max()) + 1),
-            (col_off, int(member_cols.max()) + 1),
+            (row_off, row_stop),
+            (col_off, col_stop),
         )
-        data = ds.read(1, window=window)
-        values[members] = data[member_rows - row_off, member_cols - col_off]
+        data = ds.read(1, window=window, masked=True).astype(np.float64).filled(np.inf)
+        data[~np.isfinite(data)] = np.inf
+        padded = np.pad(data, 1, constant_values=np.inf)
+        neighborhoods = np.lib.stride_tricks.sliding_window_view(padded, (3, 3))
+        values[members] = neighborhoods[member_rows - row_off, member_cols - col_off].min(
+            axis=(1, 2)
+        )
     return [values[idx] for idx in range(count)]
 
 
@@ -227,36 +215,19 @@ def sample_points(
         return []
 
     ds = _open_dataset()
-    bounds = tuple(float(value) for value in ds.bounds)
-    results: list[SamplePointResult | None] = [None] * len(points)
-    in_bounds_indexes: list[int] = []
-    in_bounds_coords: list[tuple[float, float]] = []
-
-    for idx, (lat, lng) in enumerate(points):
-        if not _in_bounds(bounds, lat, lng):
-            results[idx] = {
-                "elevation_m": None,
-                "status": "out_of_coverage",
-            }
+    results: list[SamplePointResult] = [
+        {"elevation_m": None, "status": "out_of_coverage"} for _ in points
+    ]
+    grouped_indexes = _group_pixels(ds, points)
+    rows, cols = np.asarray(list(grouped_indexes), dtype=np.int64).T
+    samples = _sample_unique(ds, rows, cols)
+    for (row, col), indexes, sample in zip(grouped_indexes, grouped_indexes.values(), samples):
+        if not (0 <= row < ds.height and 0 <= col < ds.width):
             continue
-
-        in_bounds_indexes.append(idx)
-        in_bounds_coords.append((lat, lng))
-
-    if in_bounds_coords:
-        grouped_indexes = _group_pixels(ds, in_bounds_coords)
-        rows, cols = np.asarray(list(grouped_indexes), dtype=np.int64).T
-        nodata_value = ds.nodata
-        samples = _sample_unique(ds, rows, cols)
-        for indexes, sample in zip(grouped_indexes.values(), samples):
-            elev, nodata = _sample_value_to_tuple(sample, nodata_value)
-            sample_result = _sample_to_result(elev, nodata)
-            for idx in indexes:
-                results[in_bounds_indexes[idx]] = {
-                    "elevation_m": sample_result["elevation_m"],
-                    "status": sample_result["status"],
-                }
-
-    if any(result is None for result in results):
-        raise RuntimeError("missing DEM sample result")
-    return [result for result in results if result is not None]
+        for idx in indexes:
+            results[idx] = (
+                {"elevation_m": float(sample), "status": "ok"}
+                if np.isfinite(sample)
+                else {"elevation_m": None, "status": "nodata"}
+            )
+    return results
