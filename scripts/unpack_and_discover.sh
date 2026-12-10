@@ -6,13 +6,16 @@ base_dir="$(cd "$(dirname "$0")/.." && pwd)"
 download_dir="$base_dir/data/raw/downloads"
 extracted_dir="$base_dir/data/raw/extracted"
 raw_tifs_dir="$base_dir/data/raw/tifs"
+source "$base_dir/scripts/tile_cache.sh"
 
 bbox_min_lon="${BBOX_MIN_LON:--82}"
 bbox_min_lat="${BBOX_MIN_LAT:-43}"
 bbox_max_lon="${BBOX_MAX_LON:--51}"
 bbox_max_lat="${BBOX_MAX_LAT:-63}"
+bbox_signature="$(source_signature "$bbox_min_lon" "$bbox_min_lat" "$bbox_max_lon" "$bbox_max_lat" --)"
 
 mkdir -p "$extracted_dir" "$raw_tifs_dir"
+rm -f "$raw_tifs_dir/.empty-selection"
 
 if [ -d "$extracted_dir" ] && [ "$(ls -A "$extracted_dir" 2>/dev/null | wc -l | tr -d ' ')" -gt 0 ] && [ "${FORCE:-0}" != "1" ]; then
   echo "Extraction directory is not empty. Skipping extraction (set FORCE=1 to re-extract)."
@@ -44,11 +47,16 @@ else
   done
 fi
 
-shopt -s nullglob
+shopt -s nullglob nocaseglob
 all_tifs=()
+input_list="$(mktemp)"
+trap 'rm -f "$input_list"' EXIT
+find "$extracted_dir" -type f \( -iname "*.tif" -o -iname "*.tiff" \) -print0 > "$input_list"
 while IFS= read -r -d '' f; do
   all_tifs+=("$f")
-done < <(find "$extracted_dir" -type f \( -iname "*.tif" -o -iname "*.tiff" \) -print0)
+done < "$input_list"
+rm -f "$input_list"
+trap - EXIT
 
 if [ "${#all_tifs[@]}" -eq 0 ]; then
   echo "No GeoTIFFs found in $extracted_dir" >&2
@@ -96,18 +104,29 @@ done
 shopt -u nullglob
 
 linked=0
+elv_inputs=0
+linked_elv=0
 skipped_outside_bbox=0
 for tif in "${all_tifs[@]}"; do
   base_name="$(basename "$tif")"
+  is_elv=0
+  if matches_elv "$base_name"; then
+    is_elv=1
+    elv_inputs=$((elv_inputs + 1))
+  fi
   if ! bbox_intersects_from_filename "$base_name"; then
     skipped_outside_bbox=$((skipped_outside_bbox + 1))
     continue
   fi
   ln -sf "$tif" "$raw_tifs_dir/$base_name"
   linked=$((linked + 1))
+  linked_elv=$((linked_elv + is_elv))
 done
 
-if [ "$linked" -eq 0 ]; then
+if [ "$elv_inputs" -gt 0 ] && [ "$linked_elv" -eq 0 ]; then
+  printf '%s\n' "$bbox_signature" > "$raw_tifs_dir/.empty-selection"
+  echo "No elevation GeoTIFFs intersect the configured bbox in $extracted_dir"
+elif [ "$linked" -eq 0 ]; then
   echo "No GeoTIFFs intersect the configured bbox in $extracted_dir" >&2
   exit 1
 fi

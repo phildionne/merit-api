@@ -37,7 +37,7 @@ run_remote_python() {
 }
 
 echo "Checking archive reachability from Railway..."
-run_remote_python '
+run_remote_python "$(cat <<'PYTHON'
 import os
 import urllib.request
 
@@ -49,10 +49,11 @@ for index, url in enumerate(urls, start=1):
     with urllib.request.urlopen(url) as response:
         response.read(1)
     print(f"Archive source {index}/{len(urls)} is reachable.")
-'
+PYTHON
+)"
 
 echo "Importing archive into ${DEST}..."
-run_remote_python '
+run_remote_python "$(cat <<'PYTHON'
 import os
 import pathlib
 import shutil
@@ -138,6 +139,7 @@ print(
     f"{', '.join(str(dest / path) for path in sorted(top_level_paths))} "
     f"({downloaded_size} bytes)"
 )
-'
+PYTHON
+)"
 
 echo "Railway data import finished."

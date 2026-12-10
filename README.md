@@ -55,6 +55,7 @@ Canonical local elevation layout after bootstrap:
 - Clips each input raster to its overlap with the configured bbox, on the pixel grid a full-bbox clip would use, and skips rasters that do not overlap
 - Keeps one pixel of padding at internal clip edges for mosaic resampling. Reprojected inputs use a sparse temporary warp on the original target grid before cropping: changing GDAL’s warp dimensions can change nearest-neighbor values.
 - Deletes fully nodata outputs (empty clips)
+- Reuses a clip only when its source identity and bbox match; removes clips for deselected inputs
 - `scripts/build_vrt.sh` sets the mosaic extent to the grid of the original full-bbox clips, so trimming tiles does not shrink coverage
 
 ```bash
@@ -64,7 +65,7 @@ Canonical local elevation layout after bootstrap:
 ### 6. COGify the clipped tiles
 
 - Converts each clipped raster into a Cloud-Optimized GeoTIFF (COG)
-- Skips if the output COG already exists
+- Reuses a COG only when its clipped input is unchanged; removes COGs for deselected clips
 - COGs use moderate lossless compression (`COMPRESS=ZSTD`, `LEVEL=9`, `PREDICTOR=3`) and disable overviews (`OVERVIEWS=NONE`) to reduce storage usage
 
 ```bash
@@ -79,7 +80,9 @@ Builds variable-specific mosaics from COGs using `gdalbuildvrt`:
 ./scripts/build_vrt.sh
 ```
 
-The script is incremental: it rebuilds when source COGs are newer than the target VRT. Use `FORCE=1` to rebuild unconditionally.
+The script is incremental: it rebuilds when the COG inventory or source file identity changes, including removed tiles. Use `FORCE=1` to rebuild unconditionally.
+
+Run discovery and these stages in order after changing the bbox or input files. If discovery finds elevation sources but selects none, or clipping succeeds but selects no pixels, COGify removes the old COGs and VRT generation removes the old mosaic and reports that no COGs are available. Failed clip or COG conversions retain the previous tile. After cleaning intermediate data, restore the inputs before rerunning these stages.
 
 ## Quickstart: API
 
