@@ -14,7 +14,7 @@ mise exec -- make sync
 mise exec -- uv run python scripts/prepare_mrdem.py --output data/mrdem/quebec-dtm.tif
 ```
 
-The preparation script accesses the national DTM COG via GDAL HTTP range reads, clips the projected bounding rectangle of the Québec-area bbox (longitude -82 to -51, latitude 43 to 63), and adds a one-cell halo for neighborhood sampling. It does not reproject, resample, or change the vertical datum. The output is a lossless, native-grid BigTIFF COG with no overviews. Allow space for the compressed output and, if replacing an existing clip, the old file as well.
+The preparation script accesses the national DTM COG via GDAL HTTP range reads, clips the projected bounding rectangle of the Québec-area bbox (longitude -82 to -51, latitude 43 to 63), and adds a one-cell halo for neighborhood sampling. It does not reproject, resample, or change the vertical datum. The output is a native-grid Float32 BigTIFF COG with no overviews, encoded with `LERC_ZSTD` and `MAX_Z_ERROR=0.0499` m (a conservative ≤0.05 m compression-error bound). Valid masks and nodata are preserved. The compression bound is recorded in the COG metadata, prep manifest and API response. Allow space for the compressed output and, if replacing an existing clip, the old file as well.
 
 Use `--bbox WEST SOUTH EAST NORTH` to change coverage. A source-identity (ETag, length, last-modified), bounds, and creation-options manifest invalidates stale clips. Valid unchanged clips are reused; failures retain the old clip. Restart the API after replacing a clip so it opens the new local file. `--source` also supports a local raster for testing.
 
@@ -135,6 +135,7 @@ Example response shape:
   "version": 1,
   "source": {
     "provider": "mrdem",
+    "max_compression_error_m": 0.05,
     "generated_at": "2026-03-17T12:00:00.000Z",
     "request_id": "req-123"
   },
@@ -174,7 +175,7 @@ API Endpoints:
   - Rejects request bodies larger than `MAX_REQUEST_BODY_BYTES` (default `2000000`) with HTTP 413 and `error.code="payload_too_large"`.
   - Returns the original `id` alongside `elevation_m` and `status`; coordinates are transformed from WGS84 into the native grid. The minimum finite, non-nodata value of the containing cell and its eight neighbors is sampled once per unique pixel. Neighborhoods are clipped at raster edges; a neighborhood with no valid cells returns `nodata`.
   - Preserves point order in the response.
-  - Reports `source.provider: "mrdem"` so clients can track the actual source without deployment-specific configuration.
+  - Reports `source.provider: "mrdem"` and `source.max_compression_error_m: 0.05` so clients can track the source and bounded compression error without deployment-specific configuration. The compression bound is not a claim about absolute DEM or water-surface accuracy.
   - Aggregates `quality` from the returned point statuses.
   - Out-of-coverage points return `status: "out_of_coverage"` and `elevation_m: null` in the payload (HTTP 200).
 
@@ -263,13 +264,20 @@ The API emits structured JSON logs to `stdout`/`stderr` so Railway can index cus
 
 ### 4. Prepare MRDEM directly on the Railway volume
 
-For a fresh service, deploy the image, then run the included preparation script inside the service. For an existing MERIT service, schedule a maintenance window: the MRDEM reader cannot serve legacy MERIT files, and `/ready` will return 503 during clip preparation. Before cutover, verify a complete independent copy of the legacy VRT and referenced COGs and check free space on the volume for the compressed clip and preparation scratch. Do not delete the existing dataset unless downtime and removal have been authorized. The national COG is approximately 78 GiB; the projected Québec clip is approximately 80,743 × 93,734 cells (28.2 GiB uncompressed), so storage and transfer time must be checked before starting.
+For a fresh service, deploy the image, then run the included preparation script inside the service. For an existing MERIT service, schedule a maintenance window: the MRDEM reader cannot serve legacy MERIT files, and `/ready` will return 503 during clip preparation. Before cutover, verify a complete independent copy of the legacy VRT and referenced COGs and check free space on the volume. Do not delete the existing dataset unless downtime and removal have been authorized. The national COG is approximately 78 GiB; the projected Québec clip is approximately 80,743 × 93,734 cells (28.2 GiB uncompressed). A stratified 150-native-tile sample estimated LERC_ZSTD output at 3.77 GB (approximate 95% interval 3.37–4.17 GB); actual size is checked before publication. Keeping the prior bbox avoids losing river corridors outside Québec's administrative polygon.
 
 ```bash
 railway ssh --service merit-api 'python /app/scripts/prepare_mrdem.py'
 ```
 
-This writes `/data/mrdem/quebec-dtm.tif` and its manifest on the existing `merit-api-storage` volume. The national COG is not downloaded to the Mac or transferred as an archive. `/health` remains live during preparation so the container can be reached through Railway SSH; `/ready` returns 503 until the new clip is usable. To roll back, redeploy the previous MERIT-serving revision and restore its verified VRT/COG layout on `/data` from the independent copy if the original files were removed; verify `/ready` before resuming requests.
+Without SSH, use the opt-in startup preparation action. It is unset by default, so normal deployments do not prepare data or delete anything.
+
+1. Set `MRDEM_PREP_ACTION=inventory` on the target merit-api service and redeploy. The startup script logs free/total volume bytes, root entries, each legacy serving file's relative path, size and SHA-256, and the overall `MRDEM_LEGACY_DIGEST`.
+2. Compare **every** logged legacy file with an independent rollback copy. Only if all match and legacy removal is authorized, set `MRDEM_PREP_ACTION=prepare` and `MRDEM_LEGACY_DIGEST` to the verified digest. The startup script rechecks the remote source reachability, exact legacy inventory and free space, then deletes only matching `canada/elv/cog/*.tif[f]` and `mosaic/canada_elv.vrt` files. A fresh volume with no legacy serving files needs no digest.
+3. Monitor deployment logs and `/ready`. The action aborts rather than publishing a clip over 4,300,000,000 bytes, or if free space is insufficient. The API runs normally in parallel and `/health` remains live; no input is served until `/ready` is good.
+4. Remove both temporary variables after successful preparation and verify `/ready` after redeploy.
+
+This writes `/data/mrdem/quebec-dtm.tif` and its manifest on the existing `merit-api-storage` volume. The national COG is not downloaded to the Mac or transferred as an archive. To roll back, redeploy the previous MERIT-serving revision and restore its verified VRT/COG layout on `/data` from the independent copy if the original files were removed; verify `/ready` before resuming requests.
 
 ### 5. Verify the deployment end to end
 

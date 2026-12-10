@@ -1,3 +1,4 @@
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -19,7 +20,8 @@ def test_prepare_native_grid_and_invalidates_when_source_or_bbox_changes(tmp_pat
     source = tmp_path / "source.tif"
     output = tmp_path / "mrdem" / "clip.tif"
     source_transform = from_origin(1_700_000, 400_000, 30, 30)
-    data = np.arange(10000, dtype=np.float32).reshape(100, 100)
+    data = np.linspace(-5, 1000, 10000, dtype=np.float32).reshape(100, 100)
+    data[30:40, 30:40] = -32767
     with rasterio.open(
         source,
         "w",
@@ -40,21 +42,32 @@ def test_prepare_native_grid_and_invalidates_when_source_or_bbox_changes(tmp_pat
     with rasterio.open(output) as dataset:
         assert dataset.crs == rasterio.crs.CRS.from_epsg(3979)
         assert dataset.nodata == -32767
+        assert dataset.tags()["MRDEM_MAX_COMPRESSION_ERROR_M"] == "0.05"
+        assert dataset.tags(ns="IMAGE_STRUCTURE")["COMPRESSION"] == "LERC_ZSTD"
         col, row = ~source_transform @ (dataset.transform.c, dataset.transform.f)
         assert col == int(col) and row == int(row)
         window = Window.from_slices((row, row + dataset.height), (col, col + dataset.width))
         with rasterio.open(source) as original:
-            np.testing.assert_array_equal(dataset.read(1), original.read(1, window=window))
+            decoded = dataset.read(1, masked=True)
+            expected = original.read(1, window=window, masked=True)
+            np.testing.assert_array_equal(decoded.mask, expected.mask)
+            np.testing.assert_allclose(
+                decoded.compressed(), expected.compressed(), atol=0.05, rtol=0
+            )
+    manifest = json.loads(output.with_suffix(".json").read_text())
+    assert manifest["signature"]["max_compression_error_m"] == 0.05
     initial_mtime = output.stat().st_mtime_ns
     prepare_mrdem.prepare(str(source), output, bbox)
     assert output.stat().st_mtime_ns == initial_mtime
 
     with rasterio.open(source, "r+") as dst:
-        dst.write(data + 1, 1)
+        dst.write(np.where(data == -32767, data, data + 1), 1)
     prepare_mrdem.prepare(str(source), output, bbox)
     assert output.stat().st_mtime_ns != initial_mtime
     with rasterio.open(output) as dataset, rasterio.open(source) as original:
-        np.testing.assert_array_equal(dataset.read(1), original.read(1, window=window))
+        np.testing.assert_allclose(
+            dataset.read(1), original.read(1, window=window), atol=0.05, rtol=0
+        )
 
     west, south, east, north = bbox
     new_bbox = (west, south, (west + east) / 2, north)
@@ -72,6 +85,11 @@ def test_prepare_native_grid_and_invalidates_when_source_or_bbox_changes(tmp_pat
     assert output.stat().st_mtime_ns == previous_mtime
     assert output.with_suffix(".json").read_text() == previous_manifest
 
+    with pytest.raises(RuntimeError, match="exceeds limit"):
+        prepare_mrdem.prepare(str(source), output, new_bbox, max_output_bytes=1)
+    assert output.stat().st_mtime_ns == previous_mtime
+    assert output.with_suffix(".json").read_text() == previous_manifest
+
     prepare_mrdem.prepare(str(source), output, new_bbox)
     with rasterio.open(output) as dataset:
         assert dataset.width < window.width
@@ -81,7 +99,7 @@ def test_prepare_native_grid_and_invalidates_when_source_or_bbox_changes(tmp_pat
 def test_prepare_rebuilds_tail_truncated_multiblock_clip(tmp_path: Path) -> None:
     source = tmp_path / "source.tif"
     output = tmp_path / "clip.tif"
-    data = np.arange(1024 * 1024, dtype=np.float32).reshape(1024, 1024)
+    data = np.linspace(-5, 1000, 1024 * 1024, dtype=np.float32).reshape(1024, 1024)
     with rasterio.open(
         source,
         "w",
@@ -107,4 +125,42 @@ def test_prepare_rebuilds_tail_truncated_multiblock_clip(tmp_path: Path) -> None
     prepare_mrdem.prepare(str(source), output, bbox)
     assert output.stat().st_size == initial_size
     with rasterio.open(output) as dataset:
-        np.testing.assert_array_equal(dataset.read(1), data)
+        np.testing.assert_allclose(dataset.read(1), data, atol=0.05, rtol=0)
+
+
+def test_legacy_removal_requires_matching_inventory_and_preserves_other_data(
+    tmp_path: Path,
+) -> None:
+    legacy = tmp_path / "canada/elv/cog/test_elv.tif"
+    legacy.parent.mkdir(parents=True)
+    _ = legacy.write_bytes(b"merit tile")
+    vrt = tmp_path / "mosaic/canada_elv.vrt"
+    vrt.parent.mkdir()
+    _ = vrt.write_bytes(b"merit vrt")
+    other = tmp_path / "mosaic/keep.vrt"
+    _ = other.write_bytes(b"unrelated")
+    inventory = prepare_mrdem.legacy_inventory(tmp_path)
+    assert set(inventory) == {"canada/elv/cog/test_elv.tif", "mosaic/canada_elv.vrt"}
+    digest = prepare_mrdem.inventory_digest(inventory)
+    with pytest.raises(RuntimeError, match="does not match"):
+        prepare_mrdem.remove_verified_legacy(tmp_path, None)
+    assert legacy.exists() and vrt.exists()
+    _ = legacy.write_bytes(b"new content")
+    with pytest.raises(RuntimeError, match="does not match"):
+        prepare_mrdem.remove_verified_legacy(tmp_path, digest)
+    assert legacy.exists() and vrt.exists()
+    new_digest = prepare_mrdem.inventory_digest(prepare_mrdem.legacy_inventory(tmp_path))
+    prepare_mrdem.remove_verified_legacy(tmp_path, new_digest)
+    assert not legacy.exists() and not vrt.exists()
+    assert other.read_bytes() == b"unrelated"
+
+
+def test_legacy_inventory_refuses_symlink(tmp_path: Path) -> None:
+    legacy = tmp_path / "canada/elv/cog/test_elv.tif"
+    legacy.parent.mkdir(parents=True)
+    target = tmp_path / "keep.tif"
+    _ = target.write_bytes(b"unrelated")
+    legacy.symlink_to(target)
+    with pytest.raises(RuntimeError, match="Refusing symlink"):
+        _ = prepare_mrdem.legacy_inventory(tmp_path)
+    assert target.exists()

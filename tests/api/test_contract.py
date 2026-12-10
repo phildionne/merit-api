@@ -40,6 +40,7 @@ def _assert_envelope(payload: dict[str, object], total_points: int) -> None:
     assert payload["version"] == 1
     assert "source" in payload
     assert payload["source"]["provider"] == "mrdem"
+    assert payload["source"]["max_compression_error_m"] == 0.05
     assert "generated_at" in payload["source"]
     assert "request_id" in payload["source"]
     assert payload["source"]["generated_at"].endswith("Z")

@@ -3,6 +3,8 @@ from typing import ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, field_serializer, model_validator
 
+MRDEM_MAX_COMPRESSION_ERROR_M = 0.05
+
 
 class ElevationPointRequest(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
@@ -60,6 +62,7 @@ class SampledPointResponse(BaseModel):
 
 class SourceMetaResponse(BaseModel):
     provider: Literal["mrdem"] = "mrdem"
+    max_compression_error_m: float = MRDEM_MAX_COMPRESSION_ERROR_M
     generated_at: datetime
     request_id: str
 

@@ -14,6 +14,7 @@ from rasterio.warp import transform
 from rasterio.windows import Window
 
 from .logging import get_logger
+from .models import MRDEM_MAX_COMPRESSION_ERROR_M
 
 _DEM_PATH = os.getenv("MRDEM_PATH", "/data/mrdem/quebec-dtm.tif")
 MRDEM_CRS = rasterio.crs.CRS.from_epsg(3979)
@@ -55,8 +56,13 @@ def validate_grid(dataset: DatasetReader) -> None:
 
 def validate_source(dataset: DatasetReader) -> None:
     validate_grid(dataset)
-    if dataset.tags(ns="IMAGE_STRUCTURE").get("LAYOUT") != "COG":
+    structure = dataset.tags(ns="IMAGE_STRUCTURE")
+    if structure.get("LAYOUT") != "COG":
         raise RasterioIOError("Expected an MRDEM Cloud Optimized GeoTIFF")
+    if structure.get("COMPRESSION", "").startswith("LERC") and dataset.tags().get(
+        "MRDEM_MAX_COMPRESSION_ERROR_M"
+    ) != str(MRDEM_MAX_COMPRESSION_ERROR_M):
+        raise RasterioIOError("MRDEM LERC COG is missing the bounded compression provenance")
     _ = dataset.read(1, window=Window.from_slices((0, 1), (0, 1)))
 
 
