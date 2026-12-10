@@ -26,6 +26,7 @@ def test_mosaics_match_original_full_tiles(tmp_path: Path) -> None:
     scripts.mkdir()
     for name in (
         "build_vrt.sh",
+        "tile_cache.sh",
         "mosaic_grid.py",
         "make_hypsometric_overlay.sh",
         "build_overlay_band_vrts.sh",
