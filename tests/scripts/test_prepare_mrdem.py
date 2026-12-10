@@ -273,3 +273,45 @@ def test_unsafe_railway_destination_cannot_remove_legacy(tmp_path: Path) -> None
             expected_legacy_digest=digest,
         )
     assert legacy.read_bytes() == b"legacy"
+
+
+def test_retain_legacy_uses_only_available_space_and_never_deletes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "data"
+    legacy = root / "canada/elv/cog/test_elv.tif"
+    legacy.parent.mkdir(parents=True)
+    _ = legacy.write_bytes(b"legacy")
+    output = root / "mrdem/quebec-dtm.tif"
+    source = tmp_path / "source.tif"
+    with rasterio.open(
+        source,
+        "w",
+        driver="GTiff",
+        width=8,
+        height=8,
+        count=1,
+        dtype="float32",
+        crs="EPSG:3979",
+        transform=from_origin(1_700_000, 400_000, 30, 30),
+        nodata=-32767,
+    ) as dst:
+        dst.write(np.ones((8, 8), dtype=np.float32), 1)
+    digest = prepare_mrdem.inventory_digest(prepare_mrdem.legacy_inventory(root))
+    with patch.object(
+        shutil,
+        "disk_usage",
+        return_value=SimpleNamespace(free=prepare_mrdem.RAILWAY_HEADROOM_BYTES + 100_000),
+    ):
+        prepare_mrdem.prepare(
+            str(source),
+            output,
+            (-82, 43, -51, 63),
+            max_output_bytes=prepare_mrdem.RAILWAY_MAX_OUTPUT_BYTES,
+            legacy_root=root,
+            expected_legacy_digest=digest,
+            retain_legacy=True,
+        )
+    assert "MRDEM byte limit 100,000" in capsys.readouterr().out
+    assert 0 < output.stat().st_size <= 100_000
+    assert legacy.read_bytes() == b"legacy"
