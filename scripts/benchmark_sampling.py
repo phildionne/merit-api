@@ -7,12 +7,14 @@ import argparse
 import random
 import statistics
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import cast
 
+import numpy as np
 import rasterio
+from numpy.typing import NDArray
 from rasterio.io import DatasetReader
 
 from merit_api import dem
@@ -39,16 +41,12 @@ def scattered_points(count: int) -> list[tuple[float, float]]:
     return [(rng.uniform(46.0, 47.0), rng.uniform(-72.0, -70.0)) for _ in range(count)]
 
 
-def unique_rounded(points: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
-    return list(dict.fromkeys((round(lat, 5), round(lng, 5)) for lat, lng in points))
-
-
 def sample_windowed(
     ds: DatasetReader,
-    coords: Sequence[tuple[float, float]],
+    rows: NDArray[np.int64],
+    cols: NDArray[np.int64],
 ) -> list[float]:
-    rows, cols = dem._pixel_indexes(ds, coords)
-    return dem._read_windows(ds, len(coords), rows, cols, dem._window_groups(ds, rows, cols))
+    return dem._read_windows(ds, len(rows), rows, cols, dem._window_groups(ds, rows, cols))
 
 
 def median_ms(fn: Callable[[], object], runs: int) -> float:
@@ -76,12 +74,12 @@ def main() -> None:
         for name, make in (("line", line_points), ("scattered", scattered_points)):
             for size in SIZES:
                 points = make(size)
-                coords = unique_rounded(points)
-                rows, cols = dem._pixel_indexes(ds, coords)
+                groups = dem._group_pixels(ds, points)
+                rows, cols = np.asarray(list(groups), dtype=np.int64).T
                 window_count = len(dem._window_groups(ds, rows, cols))
-                assert dem._sample_pointwise(ds, coords) == sample_windowed(ds, coords)
-                pointwise = median_ms(partial(dem._sample_pointwise, ds, coords), runs)
-                batched = median_ms(partial(sample_windowed, ds, coords), runs)
+                assert dem._sample_pointwise(ds, rows, cols) == sample_windowed(ds, rows, cols)
+                pointwise = median_ms(partial(dem._sample_pointwise, ds, rows, cols), runs)
+                batched = median_ms(partial(sample_windowed, ds, rows, cols), runs)
                 public = median_ms(partial(dem.sample_points, points), runs)
                 cells = (name, size, window_count, f"{pointwise:.2f}", f"{batched:.2f}")
                 print("| " + " | ".join(str(cell) for cell in cells) + f" | {public:.2f} |")

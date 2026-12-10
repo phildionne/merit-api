@@ -74,10 +74,6 @@ def _nodata() -> list[tuple[float, float]]:
     ]
 
 
-def _rounded_unique(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
-    return list(dict.fromkeys((round(lat, 5), round(lng, 5)) for lat, lng in points))
-
-
 def _sample_windowed(
     ds: DatasetReader,
     coords: list[tuple[float, float]],
@@ -99,14 +95,15 @@ def test_windowed_matches_pointwise_sampling(
     dataset: DatasetReader,
     points: list[tuple[float, float]],
 ) -> None:
-    coords = _rounded_unique(points)
+    rows, cols = dem._pixel_indexes(dataset, points)
+    reference = [sample[0] for sample in dataset.sample([(lng, lat) for lat, lng in points])]
+    pointwise = dem._sample_pointwise(dataset, rows, cols)
+    windowed = _sample_windowed(dataset, points)
 
-    pointwise = dem._sample_pointwise(dataset, coords)
-    windowed = _sample_windowed(dataset, coords)
-
-    assert len(windowed) == len(coords)
+    assert len(windowed) == len(points)
     assert [type(value) for value in windowed] == [type(value) for value in pointwise]
-    np.testing.assert_array_equal(np.array(windowed), np.array(pointwise))
+    np.testing.assert_array_equal(np.array(pointwise), np.array(reference))
+    np.testing.assert_array_equal(np.array(windowed), np.array(reference))
 
 
 @pytest.mark.parametrize(("nodata", "dtype"), [(None, "float32"), (NODATA, "int32")])
@@ -115,16 +112,19 @@ def test_windowed_matches_pointwise_for_other_nodata_and_dtypes(
     nodata: float | None,
     dtype: str,
 ) -> None:
-    coords = _rounded_unique(_edges() + _nodata() + _clustered(random.Random(3), 100))
+    coords = _edges() + _nodata() + _clustered(random.Random(3), 100)
     with rasterio.open(_write_dem(tmp_path / "dem.tif", nodata=nodata, dtype=dtype)) as ds:
-        pointwise = dem._sample_pointwise(ds, coords)
+        rows, cols = dem._pixel_indexes(ds, coords)
+        reference = [sample[0] for sample in ds.sample([(lng, lat) for lat, lng in coords])]
+        pointwise = dem._sample_pointwise(ds, rows, cols)
         windowed = _sample_windowed(ds, coords)
 
-    np.testing.assert_array_equal(np.array(windowed), np.array(pointwise))
+    np.testing.assert_array_equal(np.array(pointwise), np.array(reference))
+    np.testing.assert_array_equal(np.array(windowed), np.array(reference))
 
 
 def test_windowed_reads_once_per_occupied_window(dataset: DatasetReader) -> None:
-    coords = _rounded_unique(_clustered(random.Random(4), 300))
+    coords = _clustered(random.Random(4), 300)
     rows, cols = dem._pixel_indexes(dataset, coords)
     windows = dem._window_groups(dataset, rows, cols)
 
@@ -165,6 +165,33 @@ def test_sample_points_paths_agree_with_duplicates_nodata_and_out_of_coverage(
     assert windowed == pointwise
     statuses = {result["status"] for result in windowed}
     assert statuses == {"ok", "nodata", "out_of_coverage"}
+
+
+@pytest.mark.parametrize("windowed", [False, True])
+def test_sample_points_uses_original_pixels_and_reads_each_pixel_once(
+    dataset: DatasetReader,
+    windowed: bool,
+) -> None:
+    boundary = WEST + PIXEL
+    points = [
+        (NORTH - PIXEL / 2, boundary - 1e-6),
+        (NORTH - PIXEL / 2, boundary + 1e-6),
+        (NORTH - PIXEL / 2, boundary + PIXEL / 2),
+        (NORTH - PIXEL / 2, boundary - 1e-6),
+    ]
+    expected = [
+        {"elevation_m": float(sample[0]), "status": "ok"}
+        for sample in dataset.sample([(lng, lat) for lat, lng in points])
+    ]
+    assert expected[0] != expected[1]
+    assert expected[1] == expected[2]
+    assert expected[0] == expected[3]
+
+    with patch.object(dataset, "read", wraps=dataset.read) as read:
+        results = _sample_with_policy(dataset, points, windowed=windowed)
+
+    assert results == expected
+    assert read.call_count == (1 if windowed else 2)
 
 
 def test_sample_points_uses_pointwise_path_for_small_and_sparse_batches(
@@ -221,6 +248,7 @@ def test_open_dataset_opens_once_under_concurrency_and_closes(
     class FakeReader:
         def __init__(self) -> None:
             self.closed: bool = False
+            self.driver: str = "GTiff"
 
         def close(self) -> None:
             self.closed = True

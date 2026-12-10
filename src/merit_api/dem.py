@@ -6,6 +6,7 @@ from typing import Literal, TypedDict
 import numpy as np
 import rasterio
 from numpy.typing import NDArray
+from rasterio.errors import RasterioIOError
 from rasterio.io import DatasetReader
 from rasterio.transform import rowcol
 from rasterio.windows import Window
@@ -17,7 +18,7 @@ _DEM_PATH = os.getenv("DEM_PATH", "/data/mosaic/canada_elv.vrt")
 # Windowed sampling groups pixels into buckets of this many rows and columns and reads the
 # smallest rectangle covering each occupied bucket once.
 _WINDOW_SIZE_PX = 128
-# Below this many unique in-bounds coordinates, or when occupied buckets hold fewer than
+# Below this many unique in-bounds pixels, or when occupied buckets hold fewer than
 # _MIN_POINTS_PER_WINDOW points on average, per-point sample() is as fast or faster.
 # Measured with scripts/benchmark_sampling.py; see "Sampling performance" in the README.
 _MIN_WINDOWED_POINTS = 32
@@ -35,6 +36,20 @@ class SamplePointResult(TypedDict):
     status: Literal["ok", "nodata", "out_of_coverage"]
 
 
+def _validate_sources(dataset: DatasetReader) -> None:
+    if dataset.driver != "VRT":
+        return
+    sources = [path for path in dataset.files if path != dataset.name]
+    if not sources:
+        raise RasterioIOError("DEM VRT has no sources")
+    window = Window.from_slices((0, 1), (0, 1))
+    for path in sources:
+        with rasterio.open(path) as source:
+            if source.count < 1:
+                raise RasterioIOError(f"DEM source has no raster bands: {path}")
+            _ = source.read(1, window=window)
+
+
 def _open_dataset() -> DatasetReader:
     global _dataset
     dataset = _dataset
@@ -48,7 +63,13 @@ def _open_dataset() -> DatasetReader:
                     "event": "opening_dem_dataset",
                 },
             )
-            _dataset = rasterio.open(_DEM_PATH, thread_safe=True)
+            dataset = rasterio.open(_DEM_PATH, thread_safe=True)
+            try:
+                _validate_sources(dataset)
+            except Exception:
+                dataset.close()
+                raise
+            _dataset = dataset
             logger.info(
                 "dem_dataset_opened",
                 extra={
@@ -105,9 +126,16 @@ def _sample_value_to_tuple(
 
 def _sample_pointwise(
     ds: DatasetReader,
-    coords: Sequence[tuple[float, float]],
+    rows: NDArray[np.int64],
+    cols: NDArray[np.int64],
 ) -> list[float]:
-    return [sample[0] for sample in ds.sample([(lng, lat) for lat, lng in coords])]
+    values = np.full(len(rows), ds.nodata or 0, dtype=ds.dtypes[0])
+    height, width = ds.height, ds.width
+    for idx, (row, col) in enumerate(zip(rows, cols)):
+        if 0 <= row < height and 0 <= col < width:
+            window = Window.from_slices((int(row), int(row) + 1), (int(col), int(col) + 1))
+            values[idx] = ds.read(1, window=window)[0, 0]
+    return list(values)
 
 
 def _pixel_indexes(
@@ -127,6 +155,17 @@ def _pixel_indexes(
         rows.append(np.asarray(chunk_rows, dtype=np.int64))
         cols.append(np.asarray(chunk_cols, dtype=np.int64))
     return np.concatenate(rows), np.concatenate(cols)
+
+
+def _group_pixels(
+    ds: DatasetReader,
+    coords: Sequence[tuple[float, float]],
+) -> dict[tuple[int, int], list[int]]:
+    rows, cols = _pixel_indexes(ds, coords)
+    groups: dict[tuple[int, int], list[int]] = {}
+    for idx, (row, col) in enumerate(zip(rows, cols)):
+        groups.setdefault((int(row), int(col)), []).append(idx)
+    return groups
 
 
 def _window_groups(
@@ -170,15 +209,15 @@ def _read_windows(
 
 def _sample_unique(
     ds: DatasetReader,
-    coords: Sequence[tuple[float, float]],
+    rows: NDArray[np.int64],
+    cols: NDArray[np.int64],
 ) -> list[float]:
-    if len(coords) < _MIN_WINDOWED_POINTS:
-        return _sample_pointwise(ds, coords)
-    rows, cols = _pixel_indexes(ds, coords)
+    if len(rows) < _MIN_WINDOWED_POINTS:
+        return _sample_pointwise(ds, rows, cols)
     groups = _window_groups(ds, rows, cols)
     if sum(len(group) for group in groups) < _MIN_POINTS_PER_WINDOW * len(groups):
-        return _sample_pointwise(ds, coords)
-    return _read_windows(ds, len(coords), rows, cols, groups)
+        return _sample_pointwise(ds, rows, cols)
+    return _read_windows(ds, len(rows), rows, cols, groups)
 
 
 def sample_points(
@@ -190,8 +229,8 @@ def sample_points(
     ds = _open_dataset()
     bounds = tuple(float(value) for value in ds.bounds)
     results: list[SamplePointResult | None] = [None] * len(points)
-    grouped_indexes: dict[tuple[float, float], list[int]] = {}
-    unique_in_bounds: list[tuple[float, float]] = []
+    in_bounds_indexes: list[int] = []
+    in_bounds_coords: list[tuple[float, float]] = []
 
     for idx, (lat, lng) in enumerate(points):
         if not _in_bounds(bounds, lat, lng):
@@ -201,20 +240,19 @@ def sample_points(
             }
             continue
 
-        rounded = (round(lat, 5), round(lng, 5))
-        if rounded not in grouped_indexes:
-            grouped_indexes[rounded] = []
-            unique_in_bounds.append(rounded)
-        grouped_indexes[rounded].append(idx)
+        in_bounds_indexes.append(idx)
+        in_bounds_coords.append((lat, lng))
 
-    if unique_in_bounds:
+    if in_bounds_coords:
+        grouped_indexes = _group_pixels(ds, in_bounds_coords)
+        rows, cols = np.asarray(list(grouped_indexes), dtype=np.int64).T
         nodata_value = ds.nodata
-        samples = _sample_unique(ds, unique_in_bounds)
-        for rounded, sample in zip(unique_in_bounds, samples):
+        samples = _sample_unique(ds, rows, cols)
+        for indexes, sample in zip(grouped_indexes.values(), samples):
             elev, nodata = _sample_value_to_tuple(sample, nodata_value)
             sample_result = _sample_to_result(elev, nodata)
-            for idx in grouped_indexes[rounded]:
-                results[idx] = {
+            for idx in indexes:
+                results[in_bounds_indexes[idx]] = {
                     "elevation_m": sample_result["elevation_m"],
                     "status": sample_result["status"],
                 }

@@ -147,12 +147,12 @@ API Endpoints:
 - **GET `/health`** is liveness-only and always returns HTTP 200 with `{ "ok": true, "status": "alive" }`. Docker `HEALTHCHECK` probes this endpoint.
 - **GET `/ready`** is readiness and returns:
   - HTTP 200 with `{ "ok": true, "status": "ready", "checks": { "api_key": true, "dem": true } }` when the service is ready.
-  - HTTP 503 with `{ "ok": false, "status": "not_ready", "checks": ... }` when API key or DEM prerequisites are missing.
+  - HTTP 503 with `{ "ok": false, "status": "not_ready", "checks": ... }` when API key or DEM prerequisites are missing. At VRT initialization, the DEM check opens every referenced source and reads a 1×1 band-1 window from each; it does not verify every raster block or reopen sources on subsequent successful readiness checks.
 - **POST `/elevations`**:
   - Accepts a JSON body containing `points`.
   - Each point must include a unique string `id` plus GeoJSON-style `coordinates` in `[lng, lat]` order.
   - Rejects request bodies larger than `MAX_REQUEST_BODY_BYTES` (default `2000000`) with HTTP 413 and `error.code="payload_too_large"`.
-  - Returns the original `id` alongside `elevation_m` and `status`; repeated coordinates rounded to 5 decimal places may be sampled once internally and reused.
+  - Returns the original `id` alongside `elevation_m` and `status`; coordinates in the same raster pixel are sampled once internally and reused, without rounding coordinates.
   - Preserves point order in the response.
   - Aggregates `quality` from the returned point statuses.
   - Out-of-coverage points return `status: "out_of_coverage"` and `elevation_m: null` in the payload (HTTP 200).
@@ -499,7 +499,7 @@ It removes:
 
 ## Sampling performance
 
-`POST /elevations` rounds coordinates to 5 decimals and deduplicates them. Batches of at least 32 unique in-bounds coordinates whose occupied 128×128 pixel buckets hold at least 2 points on average read band 1 once per occupied bucket (the smallest rectangle covering its points) and scatter values back in input order. Smaller or sparser batches use Rasterio's per-point `sample()`, which reads one 1×1 window per coordinate. Both paths return identical values, including nodata and edge pixels.
+`POST /elevations` maps original coordinates to raster pixels and deduplicates by pixel. Batches of at least 32 unique in-bounds pixels whose occupied 128×128 pixel buckets hold at least 2 points on average read band 1 once per occupied bucket (the smallest rectangle covering its points) and scatter values back in input order. Smaller or sparser batches read one 1×1 window per unique pixel. Both paths return identical values, including nodata and edge pixels.
 
 On the local mosaic the two strategies were close for a 16-point line; by 32 points, the windowed read took 0.26 ms versus 0.42 ms pointwise. Scattered batches that averaged fewer than two points per bucket sometimes slowed down, so the sampler keeps the pointwise path for those too. To repeat the comparison:
 
