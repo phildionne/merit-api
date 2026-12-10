@@ -407,6 +407,11 @@ The viewer supports three configuration sources (highest priority first):
 2. `localStorage` (saved by the in-page config panel)
 3. `window.MERIT_CONFIG` template object (`API_BASE`, `TERRACOTTA_BASE`, `API_KEY`)
 
+API keys are scoped to their API origin (scheme, host, and port). Changing the
+origin without supplying a new key clears the previously selected key. Saved
+keys from older viewer versions must be entered again; they have no origin
+binding.
+
 ## Hypsometric overlay workflow
 
 This repo can generate a pre-colored elevation overlay (0–1000m ramp) and serve it via Terracotta, with a Leaflet opacity slider in the viewer.
