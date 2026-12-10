@@ -40,6 +40,7 @@ def _assert_envelope(payload: dict[str, object], total_points: int) -> None:
     assert payload["version"] == 1
     assert "source" in payload
     assert payload["source"]["provider"] == "mrdem"
+    assert payload["source"]["max_compression_error_m"] == 0.05
     assert "generated_at" in payload["source"]
     assert "request_id" in payload["source"]
     assert payload["source"]["generated_at"].endswith("Z")
@@ -217,6 +218,32 @@ def test_ready_rejects_legacy_grid(
         nodata=-9999,
     ) as dst:
         dst.write(np.array([[100]], np.float32), 1)
+    with make_client() as client:
+        assert client.get("/ready").status_code == 503
+
+
+@pytest.mark.parametrize("compression", ["LERC_ZSTD", "JPEG"])
+def test_ready_rejects_unapproved_lossy_compression(
+    make_client: Callable[..., TestClient], mrdem_source: Path, compression: str
+) -> None:
+    options = {"max_z_error": 20} if compression == "LERC_ZSTD" else {}
+    dtype = "float32" if compression == "LERC_ZSTD" else "uint8"
+    with rasterio.open(
+        mrdem_source,
+        "w",
+        driver="COG",
+        width=128,
+        height=128,
+        count=1,
+        dtype=dtype,
+        crs="EPSG:3979",
+        transform=from_origin(1_700_000, 400_000, 30, 30),
+        nodata=0,
+        compress=compression,
+        **options,
+    ) as dst:
+        dst.write(np.ones((128, 128), dtype=dtype), 1)
+        dst.update_tags(MRDEM_MAX_COMPRESSION_ERROR_M="0.05")
     with make_client() as client:
         assert client.get("/ready").status_code == 503
 
