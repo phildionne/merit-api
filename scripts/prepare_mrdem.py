@@ -6,8 +6,11 @@ import hashlib
 import json
 import math
 import os
+import resource
 import shutil
+import signal
 import subprocess
+import sys
 from pathlib import Path
 from typing import cast
 from urllib.request import Request, urlopen
@@ -87,24 +90,68 @@ def check_output_size(path: Path, max_output_bytes: int | None) -> None:
         raise RuntimeError(f"MRDEM clip is {size:,} bytes; exceeds limit {max_output_bytes:,}")
 
 
+def copy_vrt(vrt: Path, output: Path, max_output_bytes: int | None) -> None:
+    if max_output_bytes is not None:
+        if max_output_bytes <= 0:
+            raise ValueError("MRDEM byte limit must be positive")
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        limit = max_output_bytes if soft == resource.RLIM_INFINITY else min(soft, max_output_bytes)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard))
+        _ = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    with rasterio.Env(
+        **{**GDAL_ENV, "GDAL_CACHEMAX": 128 * 1024 * 1024, "CPL_TMPDIR": str(output.parent)}
+    ):
+        copy(vrt, output, driver="COG", **OPTIONS)
+
+
+def validate_railway_destination(root: Path, output: Path) -> None:
+    expected = root / "mrdem/quebec-dtm.tif"
+    if output != expected or Path(os.getenv("MRDEM_PATH", str(expected))) != expected:
+        raise RuntimeError("Railway MRDEM destination and reader must use the default volume path")
+    if root.is_symlink() or not root.is_dir():
+        raise RuntimeError("Expected a real mounted data directory")
+    for path in (
+        output.parent,
+        output,
+        output.with_suffix(".json"),
+        output.with_suffix(".lock"),
+        output.with_suffix(".partial.tif"),
+        output.with_suffix(".partial.vrt"),
+        output.with_suffix(".partial.json"),
+    ):
+        if path.is_symlink() or path.resolve() != root.resolve() / path.relative_to(root):
+            raise RuntimeError(f"Refusing symlink at MRDEM destination: {path}")
+        if path.exists() and not (path.is_dir() if path == output.parent else path.is_file()):
+            raise RuntimeError(f"Unexpected file type at MRDEM destination: {path}")
+
+
 def prepare(
     source: str,
     output: Path,
     bbox: tuple[float, float, float, float],
     max_output_bytes: int | None = None,
+    legacy_root: Path | None = None,
+    expected_legacy_digest: str | None = None,
 ) -> None:
     west, south, east, north = bbox
     if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
         raise ValueError("Expected ordered west south east north bounds in degrees")
+    if max_output_bytes is not None and max_output_bytes <= 0:
+        raise ValueError("MRDEM byte limit must be positive")
 
+    if legacy_root is not None:
+        validate_railway_destination(legacy_root, output)
     output.parent.mkdir(parents=True, exist_ok=True)
     manifest = output.with_suffix(".json")
     temporary = output.with_suffix(".partial.tif")
     temporary_vrt = output.with_suffix(".partial.vrt")
     temporary_manifest = manifest.with_suffix(".partial.json")
     raster_source = f"/vsicurl/{source}" if source.startswith("https://") else source
-    with output.with_suffix(".lock").open("w") as lock:
+    lock_fd = os.open(output.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lock_fd, "r+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if legacy_root is not None:
+            validate_railway_destination(legacy_root, output)
         identity = source_identity(source)
         signature = {
             "version": 2,
@@ -125,16 +172,19 @@ def prepare(
                     return
             except ValueError, OSError:
                 pass
-        if (
-            max_output_bytes is not None
-            and shutil.disk_usage(output.parent).free < max_output_bytes + RAILWAY_HEADROOM_BYTES
-        ):
-            raise RuntimeError("Insufficient free space for a new MRDEM clip")
         temporary.unlink(missing_ok=True)
         temporary_vrt.unlink(missing_ok=True)
         temporary_manifest.unlink(missing_ok=True)
         try:
             window = source_window(raster_source, bbox)
+            if legacy_root is not None:
+                remove_verified_legacy(legacy_root, expected_legacy_digest)
+            if (
+                max_output_bytes is not None
+                and shutil.disk_usage(output.parent).free
+                < max_output_bytes + RAILWAY_HEADROOM_BYTES
+            ):
+                raise RuntimeError("Insufficient free space for a new MRDEM clip")
             print(f"Preparing MRDEM source window {window} into {output}", flush=True)
             command = [
                 "gdal_translate",
@@ -152,14 +202,23 @@ def prepare(
                 check=True,
                 env={**os.environ, **GDAL_ENV, "CPL_TMPDIR": str(output.parent)},
             )
-            with rasterio.Env(
-                **{
-                    **GDAL_ENV,
-                    "GDAL_CACHEMAX": 128 * 1024 * 1024,
-                    "CPL_TMPDIR": str(output.parent),
-                }
-            ):
-                copy(temporary_vrt, temporary, driver="COG", **OPTIONS)
+            writer = [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--copy-vrt",
+                str(temporary_vrt),
+                "--output",
+                str(temporary),
+            ]
+            if max_output_bytes is not None:
+                writer.extend(["--max-output-bytes", str(max_output_bytes)])
+            try:
+                _ = subprocess.run(writer, check=True)
+            except subprocess.CalledProcessError as exc:
+                size = temporary.stat().st_size if temporary.exists() else 0
+                raise RuntimeError(
+                    f"MRDEM COG writer failed (partial {size:,} bytes; byte limit {max_output_bytes})"
+                ) from exc
             check_output_size(temporary, max_output_bytes)
             with rasterio.open(temporary) as dataset:
                 validate_source(dataset)
@@ -239,10 +298,14 @@ def railway_action(action: str) -> None:
     if action == "inventory":
         print_legacy_inventory(root)
     elif action == "prepare":
-        _ = source_identity(SOURCE)
-        _ = source_window(f"/vsicurl/{SOURCE}", DEFAULT_BBOX)
-        remove_verified_legacy(root, os.getenv("MRDEM_LEGACY_DIGEST"))
-        prepare(SOURCE, Path(DEFAULT_OUTPUT), DEFAULT_BBOX, RAILWAY_MAX_OUTPUT_BYTES)
+        prepare(
+            SOURCE,
+            Path(DEFAULT_OUTPUT),
+            DEFAULT_BBOX,
+            RAILWAY_MAX_OUTPUT_BYTES,
+            legacy_root=root,
+            expected_legacy_digest=os.getenv("MRDEM_LEGACY_DIGEST"),
+        )
     else:
         raise ValueError(f"Unknown Railway MRDEM preparation action: {action}")
 
@@ -254,7 +317,15 @@ def main() -> None:
     _ = parser.add_argument("--bbox", nargs=4, type=float, default=DEFAULT_BBOX)
     _ = parser.add_argument("--max-output-bytes", type=int)
     _ = parser.add_argument("--railway-action", choices=("inventory", "prepare"))
+    _ = parser.add_argument("--copy-vrt", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.copy_vrt:
+        copy_vrt(
+            cast(Path, args.copy_vrt),
+            cast(Path, args.output),
+            cast(int | None, args.max_output_bytes),
+        )
+        return
     if args.railway_action:
         railway_action(cast(str, args.railway_action))
         return

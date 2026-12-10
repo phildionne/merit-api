@@ -1,3 +1,4 @@
+import math
 import os
 import threading
 from collections.abc import Sequence
@@ -59,10 +60,26 @@ def validate_source(dataset: DatasetReader) -> None:
     structure = dataset.tags(ns="IMAGE_STRUCTURE")
     if structure.get("LAYOUT") != "COG":
         raise RasterioIOError("Expected an MRDEM Cloud Optimized GeoTIFF")
-    if structure.get("COMPRESSION", "").startswith("LERC") and dataset.tags().get(
-        "MRDEM_MAX_COMPRESSION_ERROR_M"
-    ) != str(MRDEM_MAX_COMPRESSION_ERROR_M):
-        raise RasterioIOError("MRDEM LERC COG is missing the bounded compression provenance")
+    compression = structure.get("COMPRESSION", "NONE")
+    if compression.startswith("LERC"):
+        try:
+            error = float(structure["MAX_Z_ERROR"])
+        except (KeyError, ValueError) as exc:
+            raise RasterioIOError("MRDEM LERC COG lacks an encoder error bound") from exc
+        if (
+            not math.isfinite(error)
+            or not 0 <= error <= 0.0499
+            or dataset.tags().get("MRDEM_MAX_COMPRESSION_ERROR_M")
+            != str(MRDEM_MAX_COMPRESSION_ERROR_M)
+        ):
+            raise RasterioIOError("MRDEM LERC COG exceeds the approved compression error bound")
+    elif compression not in {"NONE", "LZW", "DEFLATE", "ZSTD", "PACKBITS", "LZMA"}:
+        raise RasterioIOError("MRDEM COG has an unapproved compression codec")
+    if (
+        dataset.dtypes[0] != "float32"
+        or dataset.tags(bidx=1, ns="IMAGE_STRUCTURE").get("NBITS", "32") != "32"
+    ):
+        raise RasterioIOError("Expected MRDEM Float32 storage without bit truncation")
     _ = dataset.read(1, window=Window.from_slices((0, 1), (0, 1)))
 
 

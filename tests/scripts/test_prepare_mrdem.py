@@ -1,7 +1,9 @@
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -85,8 +87,8 @@ def test_prepare_native_grid_and_invalidates_when_source_or_bbox_changes(tmp_pat
     assert output.stat().st_mtime_ns == previous_mtime
     assert output.with_suffix(".json").read_text() == previous_manifest
 
-    with pytest.raises(RuntimeError, match="exceeds limit"):
-        prepare_mrdem.prepare(str(source), output, new_bbox, max_output_bytes=1)
+    with pytest.raises(RuntimeError, match="byte limit 1000"):
+        prepare_mrdem.prepare(str(source), output, new_bbox, max_output_bytes=1000)
     assert output.stat().st_mtime_ns == previous_mtime
     assert output.with_suffix(".json").read_text() == previous_manifest
 
@@ -150,6 +152,12 @@ def test_legacy_removal_requires_matching_inventory_and_preserves_other_data(
         prepare_mrdem.remove_verified_legacy(tmp_path, digest)
     assert legacy.exists() and vrt.exists()
     new_digest = prepare_mrdem.inventory_digest(prepare_mrdem.legacy_inventory(tmp_path))
+    with (
+        patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=0)),
+        pytest.raises(RuntimeError, match="Insufficient volume space"),
+    ):
+        prepare_mrdem.remove_verified_legacy(tmp_path, new_digest)
+    assert legacy.exists() and vrt.exists()
     prepare_mrdem.remove_verified_legacy(tmp_path, new_digest)
     assert not legacy.exists() and not vrt.exists()
     assert other.read_bytes() == b"unrelated"
@@ -164,3 +172,85 @@ def test_legacy_inventory_refuses_symlink(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="Refusing symlink"):
         _ = prepare_mrdem.legacy_inventory(tmp_path)
     assert target.exists()
+
+
+def test_retry_cleans_stale_partial_before_space_check(tmp_path: Path) -> None:
+    source = tmp_path / "source.tif"
+    output = tmp_path / "clip.tif"
+    partial = output.with_suffix(".partial.tif")
+    _ = partial.write_bytes(b"interrupted copy")
+    with rasterio.open(
+        source,
+        "w",
+        driver="GTiff",
+        width=8,
+        height=8,
+        count=1,
+        dtype="float32",
+        crs="EPSG:3979",
+        transform=from_origin(1_700_000, 400_000, 30, 30),
+        nodata=-32767,
+    ) as dst:
+        dst.write(np.ones((8, 8), dtype=np.float32), 1)
+
+    def disk_usage(_: Path) -> SimpleNamespace:
+        return SimpleNamespace(free=0 if partial.exists() else 5_000_000_000)
+
+    with patch.object(shutil, "disk_usage", side_effect=disk_usage):
+        prepare_mrdem.prepare(str(source), output, (-82, 43, -51, 63), max_output_bytes=100_000)
+    assert output.exists()
+    assert not partial.exists()
+
+
+def test_isolated_cog_writer_cannot_exceed_byte_limit(tmp_path: Path) -> None:
+    source = tmp_path / "source.tif"
+    output = tmp_path / "partial.tif"
+    with rasterio.open(
+        source,
+        "w",
+        driver="GTiff",
+        width=512,
+        height=512,
+        count=1,
+        dtype="float32",
+        crs="EPSG:3979",
+        transform=from_origin(1_700_000, 400_000, 30, 30),
+        nodata=-32767,
+    ) as dst:
+        dst.write(np.random.default_rng(33).uniform(0, 1000, (512, 512)).astype(np.float32), 1)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(Path(prepare_mrdem.__file__)),
+            "--copy-vrt",
+            str(source),
+            "--output",
+            str(output),
+            "--max-output-bytes",
+            "1000",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert not output.exists() or output.stat().st_size <= 1000
+
+
+def test_unsafe_railway_destination_cannot_remove_legacy(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    legacy = root / "canada/elv/cog/test_elv.tif"
+    legacy.parent.mkdir(parents=True)
+    _ = legacy.write_bytes(b"legacy")
+    other = tmp_path / "other"
+    other.mkdir()
+    (root / "mrdem").symlink_to(other, target_is_directory=True)
+    digest = prepare_mrdem.inventory_digest(prepare_mrdem.legacy_inventory(root))
+    with pytest.raises(RuntimeError, match="Refusing symlink"):
+        prepare_mrdem.prepare(
+            "missing.tif",
+            root / "mrdem/quebec-dtm.tif",
+            (-82, 43, -51, 63),
+            legacy_root=root,
+            expected_legacy_digest=digest,
+        )
+    assert legacy.read_bytes() == b"legacy"
