@@ -132,6 +132,7 @@ def prepare(
     max_output_bytes: int | None = None,
     legacy_root: Path | None = None,
     expected_legacy_digest: str | None = None,
+    retain_legacy: bool = False,
 ) -> None:
     west, south, east, north = bbox
     if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
@@ -177,14 +178,20 @@ def prepare(
         temporary_manifest.unlink(missing_ok=True)
         try:
             window = source_window(raster_source, bbox)
-            if legacy_root is not None:
+            if legacy_root is not None and not retain_legacy:
                 remove_verified_legacy(legacy_root, expected_legacy_digest)
-            if (
-                max_output_bytes is not None
-                and shutil.disk_usage(output.parent).free
-                < max_output_bytes + RAILWAY_HEADROOM_BYTES
-            ):
-                raise RuntimeError("Insufficient free space for a new MRDEM clip")
+            if max_output_bytes is not None:
+                available = shutil.disk_usage(output.parent).free - RAILWAY_HEADROOM_BYTES
+                if retain_legacy:
+                    max_output_bytes = min(max_output_bytes, available)
+                    if max_output_bytes <= 0:
+                        raise RuntimeError("Insufficient free space to retain legacy MERIT files")
+                    print(
+                        f"Retaining legacy MERIT files; MRDEM byte limit {max_output_bytes:,}",
+                        flush=True,
+                    )
+                elif available < max_output_bytes:
+                    raise RuntimeError("Insufficient free space for a new MRDEM clip")
             print(f"Preparing MRDEM source window {window} into {output}", flush=True)
             command = [
                 "gdal_translate",
@@ -304,7 +311,7 @@ def railway_action(action: str) -> None:
     root = Path("/data")
     if action == "inventory":
         print_legacy_inventory(root)
-    elif action == "prepare":
+    elif action in {"prepare", "prepare-retain"}:
         prepare(
             SOURCE,
             Path(DEFAULT_OUTPUT),
@@ -312,6 +319,7 @@ def railway_action(action: str) -> None:
             RAILWAY_MAX_OUTPUT_BYTES,
             legacy_root=root,
             expected_legacy_digest=os.getenv("MRDEM_LEGACY_DIGEST"),
+            retain_legacy=action == "prepare-retain",
         )
     else:
         raise ValueError(f"Unknown Railway MRDEM preparation action: {action}")
@@ -323,7 +331,7 @@ def main() -> None:
     _ = parser.add_argument("--output", type=Path, default=os.getenv("MRDEM_PATH", DEFAULT_OUTPUT))
     _ = parser.add_argument("--bbox", nargs=4, type=float, default=DEFAULT_BBOX)
     _ = parser.add_argument("--max-output-bytes", type=int)
-    _ = parser.add_argument("--railway-action", choices=("inventory", "prepare"))
+    _ = parser.add_argument("--railway-action", choices=("inventory", "prepare", "prepare-retain"))
     _ = parser.add_argument("--copy-vrt", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.copy_vrt:
