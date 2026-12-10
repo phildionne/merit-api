@@ -90,3 +90,6 @@ jobs:
 
       - name: Run tests
         run: uv run pytest -q tests
+
+      - name: Run viewer tests
+        run: node --test tests/viewer/*.test.cjs

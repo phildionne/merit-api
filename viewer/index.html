@@ -152,14 +152,15 @@
     <button class="save" id="cfgSave" type="button">Save</button>
     <button class="reset" id="cfgReset" type="button">Reset</button>
   </div>
-  <div class="hint">Supports query params: <code>?apiBase=&amp;terracottaBase=&amp;apiKey=</code></div>
+  <div class="hint">API keys are bound to the API origin. Re-enter the key after changing origins. Supports query params: <code>?apiBase=&amp;terracottaBase=&amp;apiKey=</code></div>
 </div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
   const STORAGE_KEYS = {
     apiBase: 'merit.viewer.apiBase',
     terracottaBase: 'merit.viewer.terracottaBase',
-    apiKey: 'merit.viewer.apiKey'
+    apiCredential: 'merit.viewer.apiCredential',
+    legacyApiKey: 'merit.viewer.apiKey'
   };
 
   function safeStorageGet(key) {
@@ -193,6 +194,33 @@
     return trimmed.replace(/\/+$/, '');
   }
 
+  function apiOrigin(base) {
+    try {
+      const url = new URL(`${base}/elevations`, document.baseURI);
+      return ['http:', 'https:'].includes(url.protocol) ? url.origin : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function credentialFor(base, key) {
+    const origin = apiOrigin(base);
+    return origin && key ? { origin, key } : null;
+  }
+
+  function readSavedCredential() {
+    try {
+      const saved = JSON.parse(safeStorageGet(STORAGE_KEYS.apiCredential));
+      return typeof saved?.key === 'string' && typeof saved.origin === 'string' ? saved : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function matchingCredential(base, credential) {
+    return credential && credential.origin === apiOrigin(base) ? credential : null;
+  }
+
   const envConfig = window.MERIT_CONFIG || {};
   const params = new URLSearchParams(window.location.search);
 
@@ -210,9 +238,12 @@
     terracottaBase: normalizeBaseUrl(
       params.get('terracottaBase') || safeStorageGet(STORAGE_KEYS.terracottaBase) || defaultConfig.terracottaBase,
       defaultConfig.terracottaBase
-    ),
-    apiKey: (params.get('apiKey') || safeStorageGet(STORAGE_KEYS.apiKey) || defaultConfig.apiKey || '').trim()
+    )
   };
+  const defaultCredential = credentialFor(defaultConfig.apiBase, defaultConfig.apiKey);
+  config.credential = credentialFor(config.apiBase, (params.get('apiKey') || '').trim())
+    || matchingCredential(config.apiBase, readSavedCredential())
+    || matchingCredential(config.apiBase, defaultCredential);
 
   const map = L.map('map').setView([42.5, -58.0], 6);
   const elevEl = document.getElementById('elevReadout');
@@ -228,14 +259,12 @@
   function syncConfigInputs() {
     configInputs.apiBase.value = config.apiBase;
     configInputs.terracottaBase.value = config.terracottaBase;
-    configInputs.apiKey.value = config.apiKey;
+    configInputs.apiKey.value = config.credential?.key || '';
   }
 
   function buildAuthHeaders() {
-    if (!config.apiKey) {
-      return {};
-    }
-    return { 'X-API-Key': config.apiKey };
+    const credential = matchingCredential(config.apiBase, config.credential);
+    return credential ? { 'X-API-Key': credential.key } : {};
   }
 
   const baseLayers = {
@@ -380,11 +409,13 @@
     pending = setTimeout(async () => {
       const { lat, lng } = lastLatLng;
       try {
+        const authHeaders = buildAuthHeaders();
         const resp = await fetch(`${config.apiBase}/elevations`, {
           method: 'POST',
+          redirect: authHeaders['X-API-Key'] ? 'error' : 'follow',
           headers: {
             'Content-Type': 'application/json',
-            ...buildAuthHeaders()
+            ...authHeaders
           },
           body: JSON.stringify({
             points: [{
@@ -410,16 +441,24 @@
   });
 
   function applyConfigFromInputs({ persist }) {
-    config.apiBase = normalizeBaseUrl(configInputs.apiBase.value, defaultConfig.apiBase);
+    const apiBase = normalizeBaseUrl(configInputs.apiBase.value, defaultConfig.apiBase);
+    const key = configInputs.apiKey.value.trim();
+    if (apiOrigin(apiBase) !== apiOrigin(config.apiBase) && key === config.credential?.key) {
+      config.credential = null;
+    } else {
+      config.credential = credentialFor(apiBase, key);
+    }
+    config.apiBase = apiBase;
     config.terracottaBase = normalizeBaseUrl(configInputs.terracottaBase.value, defaultConfig.terracottaBase);
-    config.apiKey = configInputs.apiKey.value.trim();
 
     if (persist) {
       safeStorageSet(STORAGE_KEYS.apiBase, config.apiBase);
       safeStorageSet(STORAGE_KEYS.terracottaBase, config.terracottaBase);
-      safeStorageSet(STORAGE_KEYS.apiKey, config.apiKey);
+      safeStorageSet(STORAGE_KEYS.apiCredential, JSON.stringify(config.credential));
+      safeStorageRemove(STORAGE_KEYS.legacyApiKey);
     }
 
+    syncConfigInputs();
     overlayLayer.setUrl(overlayUrl());
     addDatasetBounds();
   }
@@ -431,10 +470,11 @@
   configInputs.reset.addEventListener('click', () => {
     config.apiBase = defaultConfig.apiBase;
     config.terracottaBase = defaultConfig.terracottaBase;
-    config.apiKey = defaultConfig.apiKey;
+    config.credential = defaultCredential;
     safeStorageRemove(STORAGE_KEYS.apiBase);
     safeStorageRemove(STORAGE_KEYS.terracottaBase);
-    safeStorageRemove(STORAGE_KEYS.apiKey);
+    safeStorageRemove(STORAGE_KEYS.apiCredential);
+    safeStorageRemove(STORAGE_KEYS.legacyApiKey);
     syncConfigInputs();
     overlayLayer.setUrl(overlayUrl());
     addDatasetBounds();
