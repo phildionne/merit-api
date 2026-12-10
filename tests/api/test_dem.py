@@ -36,7 +36,7 @@ def test_sample_points_dedupes_pixels_and_preserves_order() -> None:
     points = [
         (45.123454, -71.123454),
         (45.123495, -71.123495),
-        (46.0, -72.0),
+        (45.9996, -71.9996),
     ]
 
     with patch.object(dem, "_open_dataset", return_value=dataset):
@@ -57,7 +57,7 @@ def test_sample_points_skips_out_of_coverage_and_preserves_nodata() -> None:
     dataset = FakeDataset([[-9999.0]])
     points = [
         (95.0, 0.0),
-        (45.0, -71.0),
+        (44.9996, -70.9996),
     ]
 
     with patch.object(dem, "_open_dataset", return_value=dataset):
