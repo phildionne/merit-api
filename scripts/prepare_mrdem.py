@@ -257,6 +257,8 @@ def legacy_inventory(root: Path) -> dict[str, tuple[int, str]]:
             continue
         if not path.is_file():
             raise RuntimeError(f"Expected a regular legacy file: {relative}")
+        if path.stat().st_dev != root.stat().st_dev:
+            raise RuntimeError(f"Legacy file is on another filesystem: {relative}")
         with path.open("rb") as file:
             digest = hashlib.file_digest(file, "sha256").hexdigest()
         inventory[relative.as_posix()] = (path.stat().st_size, digest)
@@ -284,7 +286,12 @@ def remove_verified_legacy(root: Path, expected_digest: str | None) -> None:
     if inventory_digest(inventory) != expected_digest:
         raise RuntimeError("Legacy MERIT inventory does not match the verified rollback digest")
     required_free = RAILWAY_MAX_OUTPUT_BYTES + RAILWAY_HEADROOM_BYTES
-    if shutil.disk_usage(root).free + sum(size for size, _ in inventory.values()) < required_free:
+    reclaimable = 0
+    for name in inventory:
+        stat = (root / name).stat()
+        if stat.st_nlink == 1:
+            reclaimable += stat.st_blocks * 512
+    if shutil.disk_usage(root).free + reclaimable < required_free:
         raise RuntimeError(f"Insufficient volume space for MRDEM ({required_free:,} bytes needed)")
     for name in inventory:
         (root / name).unlink()

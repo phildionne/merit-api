@@ -174,6 +174,25 @@ def test_legacy_inventory_refuses_symlink(tmp_path: Path) -> None:
     assert target.exists()
 
 
+def test_legacy_preflight_does_not_count_hardlinked_bytes_as_reclaimable(tmp_path: Path) -> None:
+    legacy = tmp_path / "canada/elv/cog/test_elv.tif"
+    legacy.parent.mkdir(parents=True)
+    _ = legacy.write_bytes(b"legacy tile")
+    other = tmp_path / "keep.tif"
+    other.hardlink_to(legacy)
+    digest = prepare_mrdem.inventory_digest(prepare_mrdem.legacy_inventory(tmp_path))
+    almost_enough = (
+        prepare_mrdem.RAILWAY_MAX_OUTPUT_BYTES + prepare_mrdem.RAILWAY_HEADROOM_BYTES - 1
+    )
+    with (
+        patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=almost_enough)),
+        pytest.raises(RuntimeError, match="Insufficient volume space"),
+    ):
+        prepare_mrdem.remove_verified_legacy(tmp_path, digest)
+    assert legacy.read_bytes() == b"legacy tile"
+    assert other.read_bytes() == b"legacy tile"
+
+
 def test_retry_cleans_stale_partial_before_space_check(tmp_path: Path) -> None:
     source = tmp_path / "source.tif"
     output = tmp_path / "clip.tif"
