@@ -125,6 +125,21 @@ def validate_railway_destination(root: Path, output: Path) -> None:
             raise RuntimeError(f"Unexpected file type at MRDEM destination: {path}")
 
 
+def preparation_signature(
+    source: str,
+    bbox: tuple[float, float, float, float],
+    identity: dict[str, str | int | None],
+) -> dict[str, object]:
+    return {
+        "version": 2,
+        "source": source,
+        "identity": identity,
+        "bbox": list(bbox),
+        "options": OPTIONS,
+        "max_compression_error_m": MRDEM_MAX_COMPRESSION_ERROR_M,
+    }
+
+
 def prepare(
     source: str,
     output: Path,
@@ -154,14 +169,7 @@ def prepare(
         if legacy_root is not None:
             validate_railway_destination(legacy_root, output)
         identity = source_identity(source)
-        signature = {
-            "version": 2,
-            "source": source,
-            "identity": identity,
-            "bbox": list(bbox),
-            "options": OPTIONS,
-            "max_compression_error_m": MRDEM_MAX_COMPRESSION_ERROR_M,
-        }
+        signature = preparation_signature(source, bbox, identity)
         if output.exists() and manifest.exists():
             try:
                 cached = json.loads(manifest.read_text())
@@ -286,13 +294,17 @@ def print_legacy_inventory(root: Path) -> None:
     print(f"MRDEM_LEGACY_DIGEST {inventory_digest(inventory)}", flush=True)
 
 
-def remove_verified_legacy(root: Path, expected_digest: str | None) -> None:
+def remove_verified_legacy(
+    root: Path,
+    expected_digest: str | None,
+    *,
+    required_free: int = RAILWAY_MAX_OUTPUT_BYTES + RAILWAY_HEADROOM_BYTES,
+) -> None:
     inventory = legacy_inventory(root)
     if not inventory:
         return
     if inventory_digest(inventory) != expected_digest:
         raise RuntimeError("Legacy MERIT inventory does not match the verified rollback digest")
-    required_free = RAILWAY_MAX_OUTPUT_BYTES + RAILWAY_HEADROOM_BYTES
     reclaimable = 0
     for name in inventory:
         stat = (root / name).stat()
@@ -302,15 +314,51 @@ def remove_verified_legacy(root: Path, expected_digest: str | None) -> None:
         raise RuntimeError(f"Insufficient volume space for MRDEM ({required_free:,} bytes needed)")
     for name in inventory:
         (root / name).unlink()
-    print(f"Removed {len(inventory)} verified legacy MERIT files", flush=True)
+    removed_bytes = sum(size for size, _ in inventory.values())
+    print(
+        f"Removed {len(inventory)} verified legacy MERIT files ({removed_bytes} bytes), digest={expected_digest}",
+        flush=True,
+    )
     if shutil.disk_usage(root).free < required_free:
         raise RuntimeError("Insufficient free space on the MRDEM volume after legacy removal")
+
+
+def purge_legacy(root: Path, expected_digest: str | None) -> None:
+    if not expected_digest:
+        raise RuntimeError("Legacy purge requires the approved inventory digest")
+    output = root / "mrdem/quebec-dtm.tif"
+    validate_railway_destination(root, output)
+    lock_fd = os.open(output.with_suffix(".lock"), os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(lock_fd, "r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        validate_railway_destination(root, output)
+        manifest = json.loads(output.with_suffix(".json").read_text())
+        signature = manifest.get("signature") if isinstance(manifest, dict) else None
+        identity = signature.get("identity") if isinstance(signature, dict) else None
+        if not isinstance(identity, dict) or not identity.get("etag"):
+            raise RuntimeError("Published MRDEM manifest lacks remote source identity")
+        if signature != preparation_signature(SOURCE, DEFAULT_BBOX, identity):
+            raise RuntimeError(
+                "Published MRDEM manifest does not match Railway preparation settings"
+            )
+        if manifest.get("output_bytes") != output.stat().st_size:
+            raise RuntimeError("Published MRDEM size does not match its manifest")
+        with rasterio.open(output) as dataset:
+            validate_source(dataset)
+        before = shutil.disk_usage(root)
+        print(f"MRDEM_PURGE_BEFORE total={before.total} free={before.free}", flush=True)
+        remove_verified_legacy(root, expected_digest, required_free=0)
+        if legacy_inventory(root):
+            raise RuntimeError("Legacy MERIT files remain after purge")
+        print_legacy_inventory(root)
 
 
 def railway_action(action: str) -> None:
     root = Path("/data")
     if action == "inventory":
         print_legacy_inventory(root)
+    elif action == "purge-legacy":
+        purge_legacy(root, os.getenv("MRDEM_LEGACY_DIGEST"))
     elif action in {"prepare", "prepare-retain"}:
         prepare(
             SOURCE,
@@ -331,7 +379,9 @@ def main() -> None:
     _ = parser.add_argument("--output", type=Path, default=os.getenv("MRDEM_PATH", DEFAULT_OUTPUT))
     _ = parser.add_argument("--bbox", nargs=4, type=float, default=DEFAULT_BBOX)
     _ = parser.add_argument("--max-output-bytes", type=int)
-    _ = parser.add_argument("--railway-action", choices=("inventory", "prepare", "prepare-retain"))
+    _ = parser.add_argument(
+        "--railway-action", choices=("inventory", "prepare", "prepare-retain", "purge-legacy")
+    )
     _ = parser.add_argument("--copy-vrt", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.copy_vrt:

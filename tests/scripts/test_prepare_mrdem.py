@@ -193,6 +193,113 @@ def test_legacy_preflight_does_not_count_hardlinked_bytes_as_reclaimable(tmp_pat
     assert other.read_bytes() == b"legacy tile"
 
 
+@pytest.fixture
+def purge_volume(tmp_path: Path) -> Path:
+    output = tmp_path / "mrdem/quebec-dtm.tif"
+    output.parent.mkdir()
+    with rasterio.open(
+        output,
+        "w",
+        driver="COG",
+        width=8,
+        height=8,
+        count=1,
+        dtype="float32",
+        crs="EPSG:3979",
+        transform=from_origin(1_700_000, 400_000, 30, 30),
+        nodata=-32767,
+    ) as dst:
+        dst.write(np.ones((8, 8), dtype=np.float32), 1)
+    signature = prepare_mrdem.preparation_signature(
+        prepare_mrdem.SOURCE,
+        prepare_mrdem.DEFAULT_BBOX,
+        {"etag": "test", "length": "1000", "modified": None},
+    )
+    _ = output.with_suffix(".json").write_text(
+        json.dumps({"signature": signature, "output_bytes": output.stat().st_size})
+    )
+    output.with_suffix(".lock").touch()
+    tile = tmp_path / "canada/elv/cog/test.tiff"
+    tile.parent.mkdir(parents=True)
+    _ = tile.write_bytes(b"legacy tile")
+    vrt = tmp_path / "mosaic/canada_elv.vrt"
+    vrt.parent.mkdir()
+    _ = vrt.write_bytes(b"legacy vrt")
+    _ = (vrt.parent / "other.vrt").write_bytes(b"other raster")
+    return tmp_path
+
+
+def test_purge_only_removes_verified_legacy(
+    purge_volume: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    inventory = prepare_mrdem.legacy_inventory(purge_volume)
+    digest = prepare_mrdem.inventory_digest(inventory)
+    remaining = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in purge_volume.rglob("*")
+        if path.is_file() and path.relative_to(purge_volume).as_posix() not in inventory
+    }
+    with (
+        patch.object(shutil, "disk_usage", return_value=SimpleNamespace(total=5000, free=1000)),
+        patch.object(prepare_mrdem, "source_identity", side_effect=AssertionError("remote source")),
+    ):
+        prepare_mrdem.purge_legacy(purge_volume, digest)
+        prepare_mrdem.purge_legacy(purge_volume, digest)
+    assert {path for path in purge_volume.rglob("*") if path.is_file()} == set(remaining)
+    for path, (content, mtime) in remaining.items():
+        assert path.read_bytes() == content
+        assert path.stat().st_mtime_ns == mtime
+    logs = capsys.readouterr().out
+    assert "MRDEM_PURGE_BEFORE total=5000 free=1000" in logs
+    assert f"Removed 2 verified legacy MERIT files (21 bytes), digest={digest}" in logs
+    assert "MRDEM_VOLUME total=5000 free=1000" in logs
+    assert f"MRDEM_LEGACY_DIGEST {prepare_mrdem.inventory_digest({})}" in logs
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("no-digest", "requires the approved inventory digest"),
+        ("changed", "inventory does not match"),
+        ("extra-file", "inventory does not match"),
+        ("missing-file", "inventory does not match"),
+        ("bad-dem", "not recognized"),
+        ("bad-size", "size does not match"),
+        ("no-signature", "lacks remote source identity"),
+        ("wrong-bbox", "does not match Railway preparation settings"),
+    ],
+)
+def test_purge_fails_closed(purge_volume: Path, failure: str, message: str) -> None:
+    digest = prepare_mrdem.inventory_digest(prepare_mrdem.legacy_inventory(purge_volume))
+    tile = purge_volume / "canada/elv/cog/test.tiff"
+    output = purge_volume / "mrdem/quebec-dtm.tif"
+    manifest_path = output.with_suffix(".json")
+    manifest = json.loads(manifest_path.read_text())
+    if failure == "changed":
+        _ = tile.write_bytes(b"different")
+    elif failure == "extra-file":
+        _ = tile.with_name("extra.tif").write_bytes(b"extra")
+    elif failure == "missing-file":
+        tile.unlink()
+    elif failure == "bad-dem":
+        _ = output.write_bytes(b"invalid raster")
+        manifest["output_bytes"] = output.stat().st_size
+    elif failure == "bad-size":
+        manifest["output_bytes"] = 1
+    elif failure == "no-signature":
+        del manifest["signature"]
+    elif failure == "wrong-bbox":
+        manifest["signature"]["bbox"] = [0, 0, 1, 1]
+    _ = manifest_path.write_text(json.dumps(manifest))
+    before = prepare_mrdem.legacy_inventory(purge_volume)
+    with pytest.raises(
+        RuntimeError if failure != "bad-dem" else rasterio.errors.RasterioIOError,
+        match=message,
+    ):
+        prepare_mrdem.purge_legacy(purge_volume, None if failure == "no-digest" else digest)
+    assert prepare_mrdem.legacy_inventory(purge_volume) == before
+
+
 def test_retry_cleans_stale_partial_before_space_check(tmp_path: Path) -> None:
     source = tmp_path / "source.tif"
     output = tmp_path / "clip.tif"
