@@ -422,3 +422,26 @@ def test_retain_legacy_uses_only_available_space_and_never_deletes(
     assert "MRDEM byte limit 100,000" in capsys.readouterr().out
     assert 0 < output.stat().st_size <= 100_000
     assert legacy.read_bytes() == b"legacy"
+
+
+def test_prepare_ontario_preserves_primary_and_legacy(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    primary = root / "mrdem/quebec-dtm.tif"
+    primary.parent.mkdir(parents=True)
+    _ = primary.write_bytes(b"primary raster")
+    _ = primary.with_suffix(".json").write_bytes(b"primary manifest")
+    legacy = root / "mosaic/canada_elv.vrt"
+    legacy.parent.mkdir()
+    _ = legacy.write_bytes(b"legacy")
+    output = root / prepare_mrdem.ONTARIO_FILENAME
+    with patch.object(prepare_mrdem, "prepare") as prepare:
+        prepare_mrdem.prepare_ontario(root, 4_000_000_000)
+        prepare.assert_called_once_with(
+            prepare_mrdem.SOURCE, output, prepare_mrdem.ONTARIO_BBOX, 4_000_000_000
+        )
+    output.symlink_to(primary)
+    with pytest.raises(RuntimeError, match="Refusing symlink"):
+        prepare_mrdem.prepare_ontario(root, 4_000_000_000)
+    assert primary.read_bytes() == b"primary raster"
+    assert primary.with_suffix(".json").read_bytes() == b"primary manifest"
+    assert legacy.read_bytes() == b"legacy"

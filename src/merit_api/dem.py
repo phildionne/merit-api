@@ -18,6 +18,7 @@ from .logging import get_logger
 from .models import MRDEM_MAX_COMPRESSION_ERROR_M
 
 _DEM_PATH = os.getenv("MRDEM_PATH", "/data/mrdem/quebec-dtm.tif")
+_ONTARIO_PATH = os.getenv("MRDEM_ONTARIO_PATH")
 MRDEM_CRS = rasterio.crs.CRS.from_epsg(3979)
 
 # Windowed sampling groups pixels into buckets of this many rows and columns and reads the
@@ -32,6 +33,7 @@ _ROWCOL_CHUNK = 256
 
 
 _dataset: DatasetReader | None = None
+_ontario_dataset: DatasetReader | None = None
 _dataset_lock = threading.Lock()
 logger = get_logger(__name__)
 
@@ -83,50 +85,62 @@ def validate_source(dataset: DatasetReader) -> None:
     _ = dataset.read(1, window=Window.from_slices((0, 1), (0, 1)))
 
 
+def _open_local_dataset(path: str, *, aligned_with: DatasetReader | None = None) -> DatasetReader:
+    if not Path(path).is_file():
+        raise RasterioIOError("MRDEM path must be a local raster file")
+    dataset = rasterio.open(path, thread_safe=True)
+    try:
+        validate_source(dataset)
+        if aligned_with is not None:
+            col, row = ~aligned_with.transform @ (dataset.transform.c, dataset.transform.f)
+            if not all(
+                math.isclose(index, round(index), rel_tol=0, abs_tol=1e-7) for index in (col, row)
+            ):
+                raise RasterioIOError("Ontario MRDEM must align with the primary MRDEM grid")
+    except Exception:
+        dataset.close()
+        raise
+    return dataset
+
+
 def _open_dataset() -> DatasetReader:
     global _dataset
-    dataset = _dataset
-    if dataset is not None:
+    if (dataset := _dataset) is not None:
         return dataset
     with _dataset_lock:
         if _dataset is None:
-            logger.info(
-                "opening_dem_dataset",
-                extra={
-                    "event": "opening_dem_dataset",
-                },
-            )
-            if not Path(_DEM_PATH).is_file():
-                raise RasterioIOError("MRDEM path must be a local raster file")
-            dataset = rasterio.open(_DEM_PATH, thread_safe=True)
-            try:
-                validate_source(dataset)
-            except Exception:
-                dataset.close()
-                raise
-            _dataset = dataset
-            logger.info(
-                "dem_dataset_opened",
-                extra={
-                    "event": "dem_dataset_opened",
-                },
-            )
+            logger.info("opening_dem_dataset", extra={"event": "opening_dem_dataset"})
+            _dataset = _open_local_dataset(_DEM_PATH)
+            logger.info("dem_dataset_opened", extra={"event": "dem_dataset_opened"})
         return _dataset
 
 
-def close_dataset() -> None:
-    global _dataset
+def _open_ontario_dataset(primary: DatasetReader) -> DatasetReader | None:
+    global _ontario_dataset
+    if not _ONTARIO_PATH:
+        return None
+    if (dataset := _ontario_dataset) is not None:
+        return dataset
     with _dataset_lock:
-        dataset = _dataset
+        if _ontario_dataset is None:
+            _ontario_dataset = _open_local_dataset(_ONTARIO_PATH, aligned_with=primary)
+            logger.info(
+                "ontario_dem_dataset_opened",
+                extra={"event": "ontario_dem_dataset_opened"},
+            )
+        return _ontario_dataset
+
+
+def close_dataset() -> None:
+    global _dataset, _ontario_dataset
+    with _dataset_lock:
+        datasets = (_dataset, _ontario_dataset)
         _dataset = None
-    if dataset is not None:
-        dataset.close()
-        logger.info(
-            "dem_dataset_closed",
-            extra={
-                "event": "dem_dataset_closed",
-            },
-        )
+        _ontario_dataset = None
+    for dataset in datasets:
+        if dataset is not None:
+            dataset.close()
+            logger.info("dem_dataset_closed", extra={"event": "dem_dataset_closed"})
 
 
 def _sample_pointwise(
@@ -234,13 +248,10 @@ def _sample_unique(
     return _read_windows(ds, len(rows), rows, cols, groups)
 
 
-def sample_points(
+def _sample_dataset(
+    ds: DatasetReader,
     points: Sequence[tuple[float, float]],
 ) -> list[SamplePointResult]:
-    if not points:
-        return []
-
-    ds = _open_dataset()
     results: list[SamplePointResult] = [
         {"elevation_m": None, "status": "out_of_coverage"} for _ in points
     ]
@@ -256,4 +267,17 @@ def sample_points(
                 if np.isfinite(sample)
                 else {"elevation_m": None, "status": "nodata"}
             )
+    return results
+
+
+def sample_points(points: Sequence[tuple[float, float]]) -> list[SamplePointResult]:
+    if not points:
+        return []
+    primary = _open_dataset()
+    results = _sample_dataset(primary, points)
+    if _ONTARIO_PATH:
+        outside = [i for i, result in enumerate(results) if result["status"] == "out_of_coverage"]
+        if outside and (ontario := _open_ontario_dataset(primary)) is not None:
+            for i, result in zip(outside, _sample_dataset(ontario, [points[i] for i in outside])):
+                results[i] = result
     return results

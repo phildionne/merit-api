@@ -202,6 +202,84 @@ def test_valid_cog_is_ready_without_reopening_and_samples_neighborhood(
         ]
 
 
+def _write_ontario_cog(path: Path, *, west: int) -> None:
+    with rasterio.open(
+        path,
+        "w",
+        driver="COG",
+        width=7,
+        height=3,
+        count=1,
+        dtype="float32",
+        crs="EPSG:3979",
+        transform=from_origin(west, 400_000, 30, 30),
+        nodata=-32767,
+        compress="NONE",
+    ) as dst:
+        data = np.full((3, 7), -32767, dtype=np.float32)
+        data[:, 3:] = 50
+        dst.write(data, 1)
+
+
+def test_ontario_adds_coverage_without_changing_primary_results(
+    make_client: Callable[..., TestClient], mrdem_source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ontario = mrdem_source.with_name("ontario.tif")
+    _write_ontario_cog(ontario, west=1_699_850)
+    projected = transform(
+        "EPSG:3979",
+        "EPSG:4326",
+        [1_699_955, 1_700_015, 1_699_865, 1_699_000, 1_699_955],
+        [399_955] * 5,
+    )
+    lngs, lats = projected[0], projected[1]
+    payload = _elevations_request(
+        [_sample_point(str(i), lng, lat) for i, (lng, lat) in enumerate(zip(lngs, lats))]
+    )
+    headers = {"X-API-Key": "test-api-key"}
+    with make_client() as client:
+        before = client.post("/elevations", headers=headers, json=payload)
+        assert before.status_code == 200
+    monkeypatch.setattr(app_module.dem, "_ONTARIO_PATH", str(ontario))
+    with (
+        patch.object(rasterio, "open", wraps=rasterio.open) as open_dataset,
+        make_client() as client,
+    ):
+        assert client.get("/ready").status_code == 200
+        after = client.post("/elevations", headers=headers, json=payload)
+        assert after.status_code == 200
+        assert open_dataset.call_count == 2
+        old_points = before.json()["data"]["points"]
+        new_points = after.json()["data"]["points"]
+        assert new_points == [
+            {"id": "0", "elevation_m": 50.0, "status": "ok"},
+            old_points[1],
+            {"id": "2", "elevation_m": None, "status": "nodata"},
+            old_points[3],
+            {"id": "4", "elevation_m": 50.0, "status": "ok"},
+        ]
+        assert old_points[1] == {"id": "1", "elevation_m": 100.0, "status": "ok"}
+        assert old_points[3]["status"] == "out_of_coverage"
+    assert app_module.dem._ontario_dataset is None
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_ready_rejects_configured_missing_or_misaligned_ontario(
+    make_client: Callable[..., TestClient],
+    mrdem_source: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing: bool,
+) -> None:
+    ontario = mrdem_source.with_name("ontario.tif")
+    if not missing:
+        _write_ontario_cog(ontario, west=1_699_855)
+    monkeypatch.setattr(app_module.dem, "_ONTARIO_PATH", str(ontario))
+    with make_client() as client:
+        response = client.get("/ready")
+        assert response.status_code == 503
+        assert response.json()["checks"] == {"api_key": True, "dem": False}
+
+
 def test_ready_rejects_legacy_grid(
     make_client: Callable[..., TestClient], mrdem_source: Path
 ) -> None:

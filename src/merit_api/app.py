@@ -291,7 +291,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     def ready(response: Response) -> ReadyResponse:
         try:
-            _ = dem._open_dataset()
+            _ = dem._open_ontario_dataset(dem._open_dataset())
             dem_ready = True
         except RasterioIOError:
             dem_ready = False

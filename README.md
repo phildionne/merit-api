@@ -281,6 +281,15 @@ To reclaim legacy space **after** a successful `prepare-retain` deployment, use 
 
 This writes `/data/mrdem/quebec-dtm.tif` and its manifest on the existing `merit-api-storage` volume. The national COG is not downloaded to the Mac or transferred as an archive. To roll back, redeploy the previous MERIT-serving revision and restore its verified VRT/COG layout on `/data` from the independent copy if the original files were removed; verify `/ready` before resuming requests.
 
+#### Add Ontario coverage without rebuilding the primary clip
+
+The optional Ontario COG covers the projected extent of StatsCan Ontario's WGS84 bounds (`-95.15601 41.67696 -74.32038 56.86171`) plus a pixel of padding. It is a rectangle on the same native 30 m grid, not a province mask. The primary raster still owns its entire footprint, including its overlap, nodata and clipped edge samples; only points outside that footprint use the Ontario raster. The response schema and source metadata do not change.
+
+1. Obtain approval for the build and any volume expansion. An estimate from 288 compressed blocks is **2.34 GB** for the Ontario file (approximate sampling interval **2.25–2.43 GB**, not a full build). With a 3 GB cap, check that the mounted filesystem has at least **3.1 GB free** after retaining the primary and any existing Ontario file. Use the read-only `inventory` startup action if needed. Keep one API worker, and avoid concurrent volume writers.
+2. Capture authenticated `/elevations` results for existing Québec/Labrador rivers and an overlap point, and verify `/ready`. Leave `MRDEM_ONTARIO_PATH` unset. Deploy with `MRDEM_PREP_ACTION=prepare-ontario` and `MRDEM_ONTARIO_MAX_OUTPUT_BYTES=3000000000`. The startup action writes `/data/mrdem/ontario-dtm.tif` and its manifest with a separate lock; it neither rebuilds the primary nor touches legacy files. Readiness still checks the primary while the build runs. Wait for `Prepared … ontario-dtm.tif` (or `MRDEM clip is current`) in the logs; a successful service deployment alone does not prove the background build succeeded.
+3. Remove both temporary build variables and set `MRDEM_ONTARIO_PATH=/data/mrdem/ontario-dtm.tif`, then redeploy. Verify `/ready` and compare the earlier `data.points` with the new responses for exact parity. Test the upper English River (`lng=-92.25179303`, `lat=49.99494230`): the primary alone returns `out_of_coverage`; with Ontario enabled, expect `ok` and approximately **371.99 m**. Test an overlap station such as the Petawawa River (`lng=-77.30963557`, `lat=45.89972020`) for an unchanged value.
+4. To undo, remove `MRDEM_ONTARIO_PATH` and any remaining build variables, redeploy, and verify the primary baseline and `/ready`. The Ontario file becomes unused and can remain in place; no file deletion is needed.
+
 ### 5. Verify the deployment end to end
 
 Check service state and recent logs, `/ready`, and authenticated `/elevations` at known points. Keep one API worker and the GDAL cache bounded to 128 MiB.
@@ -294,6 +303,7 @@ Primary environment variables:
 
 Optional:
 
+- `MRDEM_ONTARIO_PATH` (unset by default): local Ontario MRDEM COG. When set, `/ready` also checks this file is readable, uses the supported MRDEM CRS/format and aligns to the primary pixel grid.
 - `ALLOWED_ORIGINS` (default `*`): comma-separated list of origins for CORS
 - `MAX_REQUEST_BODY_BYTES` (default `2000000`): maximum HTTP request body size accepted by the API
 - `PORT` (default `8000` in the container): bind port used by gunicorn and the container health check

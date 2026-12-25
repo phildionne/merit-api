@@ -1,4 +1,4 @@
-"""Prepare a local, native-grid Québec MRDEM-30 DTM COG."""
+"""Prepare a local, native-grid MRDEM-30 DTM COG."""
 
 import argparse
 import fcntl
@@ -26,6 +26,8 @@ from merit_api.models import MRDEM_MAX_COMPRESSION_ERROR_M
 SOURCE = "https://canelevation-dem.s3.ca-central-1.amazonaws.com/mrdem-30/mrdem-30-dtm.tif"
 DEFAULT_BBOX = (-82.0, 43.0, -51.0, 63.0)
 DEFAULT_OUTPUT = "/data/mrdem/quebec-dtm.tif"
+ONTARIO_BBOX = (-95.15601, 41.67696, -74.32038, 56.86171)
+ONTARIO_FILENAME = "mrdem/ontario-dtm.tif"
 OPTIONS = {
     "COMPRESS": "LERC_ZSTD",
     "MAX_Z_ERROR": "0.0499",
@@ -108,6 +110,10 @@ def validate_railway_destination(root: Path, output: Path) -> None:
     expected = root / "mrdem/quebec-dtm.tif"
     if output != expected or Path(os.getenv("MRDEM_PATH", str(expected))) != expected:
         raise RuntimeError("Railway MRDEM destination and reader must use the default volume path")
+    validate_destination_files(root, output)
+
+
+def validate_destination_files(root: Path, output: Path) -> None:
     if root.is_symlink() or not root.is_dir():
         raise RuntimeError("Expected a real mounted data directory")
     for path in (
@@ -353,12 +359,32 @@ def purge_legacy(root: Path, expected_digest: str | None) -> None:
         print_legacy_inventory(root)
 
 
+def prepare_ontario(root: Path, max_output_bytes: int) -> None:
+    primary = root / "mrdem/quebec-dtm.tif"
+    validate_railway_destination(root, primary)
+    if os.getenv("MRDEM_ONTARIO_PATH"):
+        raise RuntimeError("Disable MRDEM_ONTARIO_PATH before building a new Ontario clip")
+    if not primary.is_file():
+        raise RuntimeError("The primary MRDEM must be present before building the Ontario clip")
+    output = root / ONTARIO_FILENAME
+    validate_destination_files(root, output)
+    prepare(SOURCE, output, ONTARIO_BBOX, max_output_bytes)
+
+
 def railway_action(action: str) -> None:
     root = Path("/data")
     if action == "inventory":
         print_legacy_inventory(root)
     elif action == "purge-legacy":
         purge_legacy(root, os.getenv("MRDEM_LEGACY_DIGEST"))
+    elif action == "prepare-ontario":
+        try:
+            max_output_bytes = int(os.environ["MRDEM_ONTARIO_MAX_OUTPUT_BYTES"])
+        except (KeyError, ValueError) as exc:
+            raise ValueError(
+                "Set MRDEM_ONTARIO_MAX_OUTPUT_BYTES to an explicit byte limit"
+            ) from exc
+        prepare_ontario(root, max_output_bytes)
     elif action in {"prepare", "prepare-retain"}:
         prepare(
             SOURCE,
@@ -380,7 +406,8 @@ def main() -> None:
     _ = parser.add_argument("--bbox", nargs=4, type=float, default=DEFAULT_BBOX)
     _ = parser.add_argument("--max-output-bytes", type=int)
     _ = parser.add_argument(
-        "--railway-action", choices=("inventory", "prepare", "prepare-retain", "purge-legacy")
+        "--railway-action",
+        choices=("inventory", "prepare", "prepare-retain", "purge-legacy", "prepare-ontario"),
     )
     _ = parser.add_argument("--copy-vrt", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
