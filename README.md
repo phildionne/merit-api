@@ -285,7 +285,7 @@ This writes `/data/mrdem/quebec-dtm.tif` and its manifest on the existing `merit
 
 The primary raster owns its entire footprint, including overlap, nodata and clipped edge samples. Points outside it try `MRDEM_SUPPLEMENT_PATHS` in order; the first raster containing a point owns it, even when the result is nodata. `/ready` validates every configured raster. The response schema and source metadata do not change.
 
-`MRDEM_PREP_REGION` takes a bundled manifest name (only `ontario` ships) or an absolute path to a JSON manifest on the service, such as `/data/regions/example.json`. A manifest has exactly these fields:
+`MRDEM_PREP_REGION` takes a bundled manifest name (only `ontario` ships) or an absolute path to a JSON manifest on the service, such as `/data/regions/example.json`. Committing a `<name>.json` manifest to `scripts/regions/` packages it in the Railway image for selection by name, without an SSH key. A manifest has exactly these fields:
 
 ```json
 {"region": "example", "bbox": [-120, 49, -110, 54]}

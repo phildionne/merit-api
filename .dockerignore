@@ -17,4 +17,5 @@ tests/
 viewer/
 scripts/*
 !scripts/prepare_mrdem.py
+!scripts/regions/
 docker-compose.yml
