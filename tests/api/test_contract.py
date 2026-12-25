@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import uuid
 from collections import deque
 from collections.abc import Callable
@@ -202,7 +203,9 @@ def test_valid_cog_is_ready_without_reopening_and_samples_neighborhood(
         ]
 
 
-def _write_ontario_cog(path: Path, *, west: int) -> None:
+def _write_supplement_cog(
+    path: Path, *, west: int, value: float = 50, nodata_cols: int = 3
+) -> None:
     with rasterio.open(
         path,
         "w",
@@ -217,20 +220,22 @@ def _write_ontario_cog(path: Path, *, west: int) -> None:
         compress="NONE",
     ) as dst:
         data = np.full((3, 7), -32767, dtype=np.float32)
-        data[:, 3:] = 50
+        data[:, nodata_cols:] = value
         dst.write(data, 1)
 
 
-def test_ontario_adds_coverage_without_changing_primary_results(
+def test_ordered_supplements_add_coverage_without_changing_primary_results(
     make_client: Callable[..., TestClient], mrdem_source: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ontario = mrdem_source.with_name("ontario.tif")
-    _write_ontario_cog(ontario, west=1_699_850)
+    first = mrdem_source.with_name("first.tif")
+    second = mrdem_source.with_name("second.tif")
+    _write_supplement_cog(first, west=1_699_850)
+    _write_supplement_cog(second, west=1_699_820, value=70, nodata_cols=0)
     projected = transform(
         "EPSG:3979",
         "EPSG:4326",
-        [1_699_955, 1_700_015, 1_699_865, 1_699_000, 1_699_955],
-        [399_955] * 5,
+        [1_699_955, 1_700_015, 1_699_865, 1_699_000, 1_699_955, 1_699_835],
+        [399_955] * 6,
     )
     lngs, lats = projected[0], projected[1]
     payload = _elevations_request(
@@ -240,7 +245,7 @@ def test_ontario_adds_coverage_without_changing_primary_results(
     with make_client() as client:
         before = client.post("/elevations", headers=headers, json=payload)
         assert before.status_code == 200
-    monkeypatch.setattr(app_module.dem, "_ONTARIO_PATH", str(ontario))
+    monkeypatch.setenv("MRDEM_SUPPLEMENT_PATHS", f"{first}{os.pathsep}{second}")
     with (
         patch.object(rasterio, "open", wraps=rasterio.open) as open_dataset,
         make_client() as client,
@@ -248,7 +253,7 @@ def test_ontario_adds_coverage_without_changing_primary_results(
         assert client.get("/ready").status_code == 200
         after = client.post("/elevations", headers=headers, json=payload)
         assert after.status_code == 200
-        assert open_dataset.call_count == 2
+        assert open_dataset.call_count == 3
         old_points = before.json()["data"]["points"]
         new_points = after.json()["data"]["points"]
         assert new_points == [
@@ -257,23 +262,46 @@ def test_ontario_adds_coverage_without_changing_primary_results(
             {"id": "2", "elevation_m": None, "status": "nodata"},
             old_points[3],
             {"id": "4", "elevation_m": 50.0, "status": "ok"},
+            {"id": "5", "elevation_m": 70.0, "status": "ok"},
         ]
         assert old_points[1] == {"id": "1", "elevation_m": 100.0, "status": "ok"}
         assert old_points[3]["status"] == "out_of_coverage"
-    assert app_module.dem._ontario_dataset is None
+    assert not app_module.dem._supplement_datasets
+
+
+def test_primary_nodata_wins_over_supplements(
+    make_client: Callable[..., TestClient], mrdem_source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    supplement = mrdem_source.with_name("supplement.tif")
+    _write_supplement_cog(mrdem_source, west=1_700_000, nodata_cols=7)
+    _write_supplement_cog(supplement, west=1_700_000, nodata_cols=0)
+    monkeypatch.setenv("MRDEM_SUPPLEMENT_PATHS", str(supplement))
+    projected = transform("EPSG:3979", "EPSG:4326", [1_700_015], [399_955])
+    with make_client() as client:
+        response = client.post(
+            "/elevations",
+            headers={"X-API-Key": "test-api-key"},
+            json=_elevations_request([_sample_point("station", projected[0][0], projected[1][0])]),
+        )
+        assert response.status_code == 200
+        assert response.json()["data"]["points"] == [
+            {"id": "station", "elevation_m": None, "status": "nodata"}
+        ]
 
 
 @pytest.mark.parametrize("missing", [True, False])
-def test_ready_rejects_configured_missing_or_misaligned_ontario(
+def test_ready_rejects_configured_missing_or_misaligned_supplement(
     make_client: Callable[..., TestClient],
     mrdem_source: Path,
     monkeypatch: pytest.MonkeyPatch,
     missing: bool,
 ) -> None:
-    ontario = mrdem_source.with_name("ontario.tif")
+    first = mrdem_source.with_name("first.tif")
+    second = mrdem_source.with_name("second.tif")
+    _write_supplement_cog(first, west=1_699_850)
     if not missing:
-        _write_ontario_cog(ontario, west=1_699_855)
-    monkeypatch.setattr(app_module.dem, "_ONTARIO_PATH", str(ontario))
+        _write_supplement_cog(second, west=1_699_855)
+    monkeypatch.setenv("MRDEM_SUPPLEMENT_PATHS", f"{first}{os.pathsep}{second}")
     with make_client() as client:
         response = client.get("/ready")
         assert response.status_code == 503

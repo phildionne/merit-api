@@ -30,6 +30,7 @@ WORKDIR /app
 
 COPY --from=builder /app/.venv /app/.venv
 COPY scripts/prepare_mrdem.py /app/scripts/prepare_mrdem.py
+COPY scripts/regions /app/scripts/regions
 
 ENV PORT=8000
 ENV MRDEM_PATH=/data/mrdem/quebec-dtm.tif

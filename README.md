@@ -281,14 +281,24 @@ To reclaim legacy space **after** a successful `prepare-retain` deployment, use 
 
 This writes `/data/mrdem/quebec-dtm.tif` and its manifest on the existing `merit-api-storage` volume. The national COG is not downloaded to the Mac or transferred as an archive. To roll back, redeploy the previous MERIT-serving revision and restore its verified VRT/COG layout on `/data` from the independent copy if the original files were removed; verify `/ready` before resuming requests.
 
-#### Add Ontario coverage without rebuilding the primary clip
+#### Add regional coverage without rebuilding the primary clip
 
-The optional Ontario COG covers the projected extent of StatsCan Ontario's WGS84 bounds (`-95.15601 41.67696 -74.32038 56.86171`) plus a pixel of padding. It is a rectangle on the same native 30 m grid, not a province mask. The primary raster still owns its entire footprint, including its overlap, nodata and clipped edge samples; only points outside that footprint use the Ontario raster. The response schema and source metadata do not change.
+The primary raster owns its entire footprint, including overlap, nodata and clipped edge samples. Points outside it try `MRDEM_SUPPLEMENT_PATHS` in order; the first raster containing a point owns it, even when the result is nodata. `/ready` validates every configured raster. The response schema and source metadata do not change.
+
+`MRDEM_PREP_REGION` takes a bundled manifest name (only `ontario` ships) or an absolute path to a JSON manifest on the service, such as `/data/regions/example.json`. A manifest has exactly these fields:
+
+```json
+{"region": "example", "bbox": [-120, 49, -110, 54]}
+```
+
+`region` is a lowercase alphanumeric identifier with optional separating hyphens, used for `/data/mrdem/<region>-dtm.tif`; `quebec` is reserved for the primary. `bbox` is `[west, south, east, north]` in WGS84. Derive bounds from the intended boundary or service area before building. Preparation writes the projected axis-aligned rectangle plus one pixel of padding, clipped to the available NRCan grid. It does not mask administrative borders, reproject, or support a bbox crossing the antimeridian. For widely separated areas use multiple clips; an oversized rectangle wastes storage. All files use the same native north-up EPSG:3979 30 m grid, so a different grid or gaps in the national source are not covered by adding a manifest.
+
+**Ontario example:** The bundled manifest uses StatsCan bounds `[-95.15601, 41.67696, -74.32038, 56.86171]`.
 
 1. Obtain approval for the build and any volume expansion. An estimate from 288 compressed blocks is **2.34 GB** for the Ontario file (approximate sampling interval **2.25–2.43 GB**, not a full build). With a 3 GB cap, check that the mounted filesystem has at least **3.1 GB free** after retaining the primary and any existing Ontario file. Use the read-only `inventory` startup action if needed. Keep one API worker, and avoid concurrent volume writers.
-2. Capture authenticated `/elevations` results for existing Québec/Labrador rivers and an overlap point, and verify `/ready`. Leave `MRDEM_ONTARIO_PATH` unset. Deploy with `MRDEM_PREP_ACTION=prepare-ontario` and `MRDEM_ONTARIO_MAX_OUTPUT_BYTES=3000000000`. The startup action writes `/data/mrdem/ontario-dtm.tif` and its manifest with a separate lock; it neither rebuilds the primary nor touches legacy files. Readiness still checks the primary while the build runs. Wait for `Prepared … ontario-dtm.tif` (or `MRDEM clip is current`) in the logs; a successful service deployment alone does not prove the background build succeeded.
-3. Remove both temporary build variables and set `MRDEM_ONTARIO_PATH=/data/mrdem/ontario-dtm.tif`, then redeploy. Verify `/ready` and compare the earlier `data.points` with the new responses for exact parity. Test the upper English River (`lng=-92.25179303`, `lat=49.99494230`): the primary alone returns `out_of_coverage`; with Ontario enabled, expect `ok` and approximately **371.99 m**. Test an overlap station such as the Petawawa River mainstem (`lng=-77.32326462`, `lat=45.88372996`) for an unchanged value.
-4. To undo, remove `MRDEM_ONTARIO_PATH` and any remaining build variables, redeploy, and verify the primary baseline and `/ready`. The Ontario file becomes unused and can remain in place; no file deletion is needed.
+2. Capture authenticated `/elevations` results for existing Québec/Labrador rivers and an overlap point, and verify `/ready`. Leave the Ontario file out of `MRDEM_SUPPLEMENT_PATHS`. Deploy with `MRDEM_PREP_ACTION=prepare-region`, `MRDEM_PREP_REGION=ontario`, and `MRDEM_PREP_MAX_OUTPUT_BYTES=3000000000`. The startup action writes `/data/mrdem/ontario-dtm.tif` and its build metadata under a separate lock; it neither rebuilds the primary nor touches legacy files. Configured coverage remains available during preparation. Wait for `Prepared … ontario-dtm.tif` (or `MRDEM clip is current`) in the logs; a successful service deployment alone does not prove the background build succeeded.
+3. Remove all three temporary build variables and append `/data/mrdem/ontario-dtm.tif` to `MRDEM_SUPPLEMENT_PATHS`, then redeploy. Verify `/ready` and compare the earlier `data.points` with the new responses for exact parity. Test the upper English River (`lng=-92.25179303`, `lat=49.99494230`): the primary alone returns `out_of_coverage`; with Ontario enabled, expect `ok` and approximately **371.99 m**. Test an overlap station such as the Petawawa River mainstem (`lng=-77.32326462`, `lat=45.88372996`) for an unchanged value.
+4. To undo, remove only the Ontario entry from `MRDEM_SUPPLEMENT_PATHS` (unset it if the list is empty) and clear any remaining build variables. Redeploy and verify the primary baseline and `/ready`. The Ontario file becomes unused and can remain in place; no file deletion is needed.
 
 ### 5. Verify the deployment end to end
 
@@ -303,7 +313,7 @@ Primary environment variables:
 
 Optional:
 
-- `MRDEM_ONTARIO_PATH` (unset by default): local Ontario MRDEM COG. When set, `/ready` also checks this file is readable, uses the supported MRDEM CRS/format and aligns to the primary pixel grid.
+- `MRDEM_SUPPLEMENT_PATHS` (unset by default): ordered local MRDEM COG paths separated by the OS path separator (`:` on Railway). `/ready` checks each file is readable, uses the supported MRDEM CRS/format and aligns to the primary pixel grid.
 - `ALLOWED_ORIGINS` (default `*`): comma-separated list of origins for CORS
 - `MAX_REQUEST_BODY_BYTES` (default `2000000`): maximum HTTP request body size accepted by the API
 - `PORT` (default `8000` in the container): bind port used by gunicorn and the container health check

@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import resource
 import shutil
 import signal
@@ -20,14 +21,12 @@ from rasterio.shutil import copy
 from rasterio.warp import transform_bounds
 from rasterio.windows import from_bounds
 
-from merit_api.dem import validate_grid, validate_source
+from merit_api.dem import supplement_paths, validate_grid, validate_source
 from merit_api.models import MRDEM_MAX_COMPRESSION_ERROR_M
 
 SOURCE = "https://canelevation-dem.s3.ca-central-1.amazonaws.com/mrdem-30/mrdem-30-dtm.tif"
 DEFAULT_BBOX = (-82.0, 43.0, -51.0, 63.0)
 DEFAULT_OUTPUT = "/data/mrdem/quebec-dtm.tif"
-ONTARIO_BBOX = (-95.15601, 41.67696, -74.32038, 56.86171)
-ONTARIO_FILENAME = "mrdem/ontario-dtm.tif"
 OPTIONS = {
     "COMPRESS": "LERC_ZSTD",
     "MAX_Z_ERROR": "0.0499",
@@ -359,16 +358,46 @@ def purge_legacy(root: Path, expected_digest: str | None) -> None:
         print_legacy_inventory(root)
 
 
-def prepare_ontario(root: Path, max_output_bytes: int) -> None:
+def load_region(selection: str) -> tuple[str, tuple[float, float, float, float]]:
+    path = Path(selection)
+    if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", selection):
+        path = Path(__file__).with_name("regions") / f"{selection}.json"
+    elif not path.is_absolute() or path.suffix != ".json":
+        raise ValueError("Expected a bundled MRDEM region name or an absolute JSON manifest path")
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or set(data) != {"region", "bbox"}:
+        raise ValueError("Expected MRDEM region manifest fields 'region' and 'bbox'")
+    name = data["region"]
+    bounds = data["bbox"]
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+        raise ValueError(
+            "Expected an MRDEM region identifier with lowercase letters, digits or hyphens"
+        )
+    if (
+        not isinstance(bounds, list)
+        or len(bounds) != 4
+        or not all(type(value) in (int, float) for value in bounds)
+    ):
+        raise ValueError("Expected four numeric MRDEM bbox coordinates")
+    west, south, east, north = cast(tuple[float, float, float, float], tuple(bounds))
+    if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
+        raise ValueError("Expected ordered west south east north bounds in degrees")
+    return name, (west, south, east, north)
+
+
+def prepare_region(root: Path, selection: str, max_output_bytes: int) -> None:
+    name, bbox = load_region(selection)
     primary = root / "mrdem/quebec-dtm.tif"
     validate_railway_destination(root, primary)
-    if os.getenv("MRDEM_ONTARIO_PATH"):
-        raise RuntimeError("Disable MRDEM_ONTARIO_PATH before building a new Ontario clip")
+    output = root / "mrdem" / f"{name}-dtm.tif"
+    if output == primary:
+        raise ValueError("A supplemental region cannot replace the primary MRDEM")
     if not primary.is_file():
-        raise RuntimeError("The primary MRDEM must be present before building the Ontario clip")
-    output = root / ONTARIO_FILENAME
+        raise RuntimeError("The primary MRDEM must be present before building a supplemental clip")
     validate_destination_files(root, output)
-    prepare(SOURCE, output, ONTARIO_BBOX, max_output_bytes)
+    if any(Path(path).resolve() == output.resolve() for path in supplement_paths()):
+        raise RuntimeError("Remove the build target from MRDEM_SUPPLEMENT_PATHS before preparation")
+    prepare(SOURCE, output, bbox, max_output_bytes)
 
 
 def railway_action(action: str) -> None:
@@ -377,14 +406,14 @@ def railway_action(action: str) -> None:
         print_legacy_inventory(root)
     elif action == "purge-legacy":
         purge_legacy(root, os.getenv("MRDEM_LEGACY_DIGEST"))
-    elif action == "prepare-ontario":
+    elif action == "prepare-region":
         try:
-            max_output_bytes = int(os.environ["MRDEM_ONTARIO_MAX_OUTPUT_BYTES"])
+            max_output_bytes = int(os.environ["MRDEM_PREP_MAX_OUTPUT_BYTES"])
         except (KeyError, ValueError) as exc:
-            raise ValueError(
-                "Set MRDEM_ONTARIO_MAX_OUTPUT_BYTES to an explicit byte limit"
-            ) from exc
-        prepare_ontario(root, max_output_bytes)
+            raise ValueError("Set MRDEM_PREP_MAX_OUTPUT_BYTES to an explicit byte limit") from exc
+        if not (region := os.getenv("MRDEM_PREP_REGION")):
+            raise ValueError("Set MRDEM_PREP_REGION to select a region manifest")
+        prepare_region(root, region, max_output_bytes)
     elif action in {"prepare", "prepare-retain"}:
         prepare(
             SOURCE,
@@ -407,7 +436,7 @@ def main() -> None:
     _ = parser.add_argument("--max-output-bytes", type=int)
     _ = parser.add_argument(
         "--railway-action",
-        choices=("inventory", "prepare", "prepare-retain", "purge-legacy", "prepare-ontario"),
+        choices=("inventory", "prepare", "prepare-retain", "purge-legacy", "prepare-region"),
     )
     _ = parser.add_argument("--copy-vrt", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()

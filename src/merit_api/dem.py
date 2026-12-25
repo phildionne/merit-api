@@ -18,7 +18,6 @@ from .logging import get_logger
 from .models import MRDEM_MAX_COMPRESSION_ERROR_M
 
 _DEM_PATH = os.getenv("MRDEM_PATH", "/data/mrdem/quebec-dtm.tif")
-_ONTARIO_PATH = os.getenv("MRDEM_ONTARIO_PATH")
 MRDEM_CRS = rasterio.crs.CRS.from_epsg(3979)
 
 # Windowed sampling groups pixels into buckets of this many rows and columns and reads the
@@ -33,7 +32,7 @@ _ROWCOL_CHUNK = 256
 
 
 _dataset: DatasetReader | None = None
-_ontario_dataset: DatasetReader | None = None
+_supplement_datasets: dict[str, DatasetReader] = {}
 _dataset_lock = threading.Lock()
 logger = get_logger(__name__)
 
@@ -41,6 +40,12 @@ logger = get_logger(__name__)
 class SamplePointResult(TypedDict):
     elevation_m: float | None
     status: Literal["ok", "nodata", "out_of_coverage"]
+
+
+def supplement_paths() -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(filter(None, os.getenv("MRDEM_SUPPLEMENT_PATHS", "").split(os.pathsep)))
+    )
 
 
 def validate_grid(dataset: DatasetReader) -> None:
@@ -94,9 +99,10 @@ def _open_local_dataset(path: str, *, aligned_with: DatasetReader | None = None)
         if aligned_with is not None:
             col, row = ~aligned_with.transform @ (dataset.transform.c, dataset.transform.f)
             if not all(
-                math.isclose(index, round(index), rel_tol=0, abs_tol=1e-7) for index in (col, row)
+                math.isfinite(index) and math.isclose(index, round(index), rel_tol=0, abs_tol=1e-7)
+                for index in (col, row)
             ):
-                raise RasterioIOError("Ontario MRDEM must align with the primary MRDEM grid")
+                raise RasterioIOError("Supplemental MRDEM must align with the primary MRDEM grid")
     except Exception:
         dataset.close()
         raise
@@ -115,28 +121,31 @@ def _open_dataset() -> DatasetReader:
         return _dataset
 
 
-def _open_ontario_dataset(primary: DatasetReader) -> DatasetReader | None:
-    global _ontario_dataset
-    if not _ONTARIO_PATH:
-        return None
-    if (dataset := _ontario_dataset) is not None:
+def _open_supplement(path: str, primary: DatasetReader) -> DatasetReader:
+    if (dataset := _supplement_datasets.get(path)) is not None:
         return dataset
     with _dataset_lock:
-        if _ontario_dataset is None:
-            _ontario_dataset = _open_local_dataset(_ONTARIO_PATH, aligned_with=primary)
+        if path not in _supplement_datasets:
+            _supplement_datasets[path] = _open_local_dataset(path, aligned_with=primary)
             logger.info(
-                "ontario_dem_dataset_opened",
-                extra={"event": "ontario_dem_dataset_opened"},
+                "supplement_dem_dataset_opened",
+                extra={"event": "supplement_dem_dataset_opened"},
             )
-        return _ontario_dataset
+        return _supplement_datasets[path]
+
+
+def validate_datasets() -> None:
+    primary = _open_dataset()
+    for path in supplement_paths():
+        _ = _open_supplement(path, primary)
 
 
 def close_dataset() -> None:
-    global _dataset, _ontario_dataset
+    global _dataset
     with _dataset_lock:
-        datasets = (_dataset, _ontario_dataset)
+        datasets = (_dataset, *_supplement_datasets.values())
         _dataset = None
-        _ontario_dataset = None
+        _supplement_datasets.clear()
     for dataset in datasets:
         if dataset is not None:
             dataset.close()
@@ -275,9 +284,11 @@ def sample_points(points: Sequence[tuple[float, float]]) -> list[SamplePointResu
         return []
     primary = _open_dataset()
     results = _sample_dataset(primary, points)
-    if _ONTARIO_PATH:
+    for path in supplement_paths():
         outside = [i for i, result in enumerate(results) if result["status"] == "out_of_coverage"]
-        if outside and (ontario := _open_ontario_dataset(primary)) is not None:
-            for i, result in zip(outside, _sample_dataset(ontario, [points[i] for i in outside])):
-                results[i] = result
+        if not outside:
+            break
+        dataset = _open_supplement(path, primary)
+        for i, result in zip(outside, _sample_dataset(dataset, [points[i] for i in outside])):
+            results[i] = result
     return results
