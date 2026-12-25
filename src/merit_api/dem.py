@@ -32,6 +32,7 @@ _ROWCOL_CHUNK = 256
 
 
 _dataset: DatasetReader | None = None
+_supplement_datasets: dict[str, DatasetReader] = {}
 _dataset_lock = threading.Lock()
 logger = get_logger(__name__)
 
@@ -39,6 +40,12 @@ logger = get_logger(__name__)
 class SamplePointResult(TypedDict):
     elevation_m: float | None
     status: Literal["ok", "nodata", "out_of_coverage"]
+
+
+def supplement_paths() -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(filter(None, os.getenv("MRDEM_SUPPLEMENT_PATHS", "").split(os.pathsep)))
+    )
 
 
 def validate_grid(dataset: DatasetReader) -> None:
@@ -83,50 +90,66 @@ def validate_source(dataset: DatasetReader) -> None:
     _ = dataset.read(1, window=Window.from_slices((0, 1), (0, 1)))
 
 
+def _open_local_dataset(path: str, *, aligned_with: DatasetReader | None = None) -> DatasetReader:
+    if not Path(path).is_file():
+        raise RasterioIOError("MRDEM path must be a local raster file")
+    dataset = rasterio.open(path, thread_safe=True)
+    try:
+        validate_source(dataset)
+        if aligned_with is not None:
+            col, row = ~aligned_with.transform @ (dataset.transform.c, dataset.transform.f)
+            if not all(
+                math.isfinite(index) and math.isclose(index, round(index), rel_tol=0, abs_tol=1e-7)
+                for index in (col, row)
+            ):
+                raise RasterioIOError("Supplemental MRDEM must align with the primary MRDEM grid")
+    except Exception:
+        dataset.close()
+        raise
+    return dataset
+
+
 def _open_dataset() -> DatasetReader:
     global _dataset
-    dataset = _dataset
-    if dataset is not None:
+    if (dataset := _dataset) is not None:
         return dataset
     with _dataset_lock:
         if _dataset is None:
-            logger.info(
-                "opening_dem_dataset",
-                extra={
-                    "event": "opening_dem_dataset",
-                },
-            )
-            if not Path(_DEM_PATH).is_file():
-                raise RasterioIOError("MRDEM path must be a local raster file")
-            dataset = rasterio.open(_DEM_PATH, thread_safe=True)
-            try:
-                validate_source(dataset)
-            except Exception:
-                dataset.close()
-                raise
-            _dataset = dataset
-            logger.info(
-                "dem_dataset_opened",
-                extra={
-                    "event": "dem_dataset_opened",
-                },
-            )
+            logger.info("opening_dem_dataset", extra={"event": "opening_dem_dataset"})
+            _dataset = _open_local_dataset(_DEM_PATH)
+            logger.info("dem_dataset_opened", extra={"event": "dem_dataset_opened"})
         return _dataset
+
+
+def _open_supplement(path: str, primary: DatasetReader) -> DatasetReader:
+    if (dataset := _supplement_datasets.get(path)) is not None:
+        return dataset
+    with _dataset_lock:
+        if path not in _supplement_datasets:
+            _supplement_datasets[path] = _open_local_dataset(path, aligned_with=primary)
+            logger.info(
+                "supplement_dem_dataset_opened",
+                extra={"event": "supplement_dem_dataset_opened"},
+            )
+        return _supplement_datasets[path]
+
+
+def validate_datasets() -> None:
+    primary = _open_dataset()
+    for path in supplement_paths():
+        _ = _open_supplement(path, primary)
 
 
 def close_dataset() -> None:
     global _dataset
     with _dataset_lock:
-        dataset = _dataset
+        datasets = (_dataset, *_supplement_datasets.values())
         _dataset = None
-    if dataset is not None:
-        dataset.close()
-        logger.info(
-            "dem_dataset_closed",
-            extra={
-                "event": "dem_dataset_closed",
-            },
-        )
+        _supplement_datasets.clear()
+    for dataset in datasets:
+        if dataset is not None:
+            dataset.close()
+            logger.info("dem_dataset_closed", extra={"event": "dem_dataset_closed"})
 
 
 def _sample_pointwise(
@@ -234,13 +257,10 @@ def _sample_unique(
     return _read_windows(ds, len(rows), rows, cols, groups)
 
 
-def sample_points(
+def _sample_dataset(
+    ds: DatasetReader,
     points: Sequence[tuple[float, float]],
 ) -> list[SamplePointResult]:
-    if not points:
-        return []
-
-    ds = _open_dataset()
     results: list[SamplePointResult] = [
         {"elevation_m": None, "status": "out_of_coverage"} for _ in points
     ]
@@ -256,4 +276,19 @@ def sample_points(
                 if np.isfinite(sample)
                 else {"elevation_m": None, "status": "nodata"}
             )
+    return results
+
+
+def sample_points(points: Sequence[tuple[float, float]]) -> list[SamplePointResult]:
+    if not points:
+        return []
+    primary = _open_dataset()
+    results = _sample_dataset(primary, points)
+    for path in supplement_paths():
+        outside = [i for i, result in enumerate(results) if result["status"] == "out_of_coverage"]
+        if not outside:
+            break
+        dataset = _open_supplement(path, primary)
+        for i, result in zip(outside, _sample_dataset(dataset, [points[i] for i in outside])):
+            results[i] = result
     return results

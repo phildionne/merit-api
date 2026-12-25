@@ -422,3 +422,70 @@ def test_retain_legacy_uses_only_available_space_and_never_deletes(
     assert "MRDEM byte limit 100,000" in capsys.readouterr().out
     assert 0 < output.stat().st_size <= 100_000
     assert legacy.read_bytes() == b"legacy"
+
+
+def test_prepare_region_preserves_primary_and_legacy(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    primary = root / "mrdem/quebec-dtm.tif"
+    primary.parent.mkdir(parents=True)
+    _ = primary.write_bytes(b"primary raster")
+    _ = primary.with_suffix(".json").write_bytes(b"primary manifest")
+    legacy = root / "mosaic/canada_elv.vrt"
+    legacy.parent.mkdir()
+    _ = legacy.write_bytes(b"legacy")
+    output = root / "mrdem/ontario-dtm.tif"
+    with patch.object(prepare_mrdem, "prepare") as prepare:
+        prepare_mrdem.prepare_region(root, "ontario", 4_000_000_000)
+        prepare.assert_called_once_with(
+            prepare_mrdem.SOURCE,
+            output,
+            (-95.15601, 41.67696, -74.32038, 56.86171),
+            4_000_000_000,
+        )
+    output.symlink_to(primary)
+    with pytest.raises(RuntimeError, match="Refusing symlink"):
+        prepare_mrdem.prepare_region(root, "ontario", 4_000_000_000)
+    assert primary.read_bytes() == b"primary raster"
+    assert primary.with_suffix(".json").read_bytes() == b"primary manifest"
+    assert legacy.read_bytes() == b"legacy"
+
+
+def test_prepare_external_region_enforces_destinations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "data"
+    primary = root / "mrdem/quebec-dtm.tif"
+    primary.parent.mkdir(parents=True)
+    _ = primary.write_bytes(b"primary raster")
+    manifest = tmp_path / "next-region.json"
+    bbox = (-120, 49, -110, 54)
+    _ = manifest.write_text(json.dumps({"region": "next-region", "bbox": bbox}))
+    output = root / "mrdem/next-region-dtm.tif"
+    monkeypatch.setenv("MRDEM_SUPPLEMENT_PATHS", str(root / "mrdem/ontario-dtm.tif"))
+    with patch.object(prepare_mrdem, "prepare") as prepare:
+        prepare_mrdem.prepare_region(root, str(manifest), 3_000_000_000)
+        prepare.assert_called_once_with(prepare_mrdem.SOURCE, output, bbox, 3_000_000_000)
+    monkeypatch.setenv("MRDEM_SUPPLEMENT_PATHS", str(output))
+    with pytest.raises(RuntimeError, match="Remove the build target"):
+        prepare_mrdem.prepare_region(root, str(manifest), 3_000_000_000)
+    _ = manifest.write_text(json.dumps({"region": "quebec", "bbox": bbox}))
+    with pytest.raises(ValueError, match="cannot replace the primary"):
+        prepare_mrdem.prepare_region(root, str(manifest), 3_000_000_000)
+    assert primary.read_bytes() == b"primary raster"
+
+
+@pytest.mark.parametrize(
+    ("region", "bbox"),
+    [
+        ("../quebec", [-120, 49, -110, 54]),
+        ("west", [175, 49, -175, 54]),
+        ("west", [False, 0, 1, 1]),
+    ],
+)
+def test_region_manifest_rejects_invalid_inputs(
+    tmp_path: Path, region: str, bbox: list[object]
+) -> None:
+    manifest = tmp_path / "bad.json"
+    _ = manifest.write_text(json.dumps({"region": region, "bbox": bbox}))
+    with pytest.raises(ValueError):
+        _ = prepare_mrdem.load_region(str(manifest))
