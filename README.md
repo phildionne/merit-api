@@ -294,7 +294,9 @@ Primary environment variables:
 - `API_KEY`: shared secret for `X-API-Key`; required for successful `/elevations` requests and for `/ready` to return HTTP 200
 - `MRDEM_PATH` (default `/data/mrdem/quebec-dtm.tif`): local MRDEM COG or HTTPS URL, e.g. `https://canelevation-dem.s3.ca-central-1.amazonaws.com/mrdem-30/mrdem-30-dtm.tif`. The old `DEM_PATH` setting is ignored.
 
-Remote sampling checks the object version with HEAD on each request. GDAL `/vsicurl` handles conditional byte-range reads (`If-Match`), connection reuse, and retries; it may also issue its own HEAD to open a version for the first time. A URL fragment changes the GDAL cache key with the ETag without changing the URL sent to NRCan, so a new version never reads old cached bytes. Local and remote sources share the existing window sampler and GDAL handles the native TIFF blocks in those windows. The `/vsicurl` cache is capped at 32 MiB and the GDAL block cache at 128 MiB. GDAL uses a 2 s connect timeout, a 5 s transfer timeout, and up to two retries on eligible failures. These are per transfer, not an overall profile deadline.
+Remote sampling checks the object version with HEAD on each request. GDAL `/vsicurl` handles conditional byte-range reads (`If-Match`), connection reuse, and retries; it may also issue its own HEAD on a cold open. The origin must honor `If-Match` as NRCan's S3 endpoint does. A URL fragment changes the GDAL cache key on a new ETag or a failed read, without changing the URL sent to NRCan. This prevents stale or incomplete data from being reused. GDAL loads the TIFF tile index eagerly so a failed index range cannot be mistaken for a sparse tile. Local and remote sources share the existing window sampler.
+
+The `/vsicurl` cache is capped at 32 MiB and the GDAL block cache at 128 MiB. GDAL uses a 2 s connect timeout, a 5 s transfer timeout, and up to two retries on eligible failures. These are per transfer, not an overall profile deadline.
 
 Optional:
 

@@ -96,11 +96,16 @@ def origin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[Origin]
                 self._send_headers(412, 0)
                 return
             start, end = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
+            if start > 0 and state.failure == "precondition":
+                self._send_headers(412, 0)
+                return
             end = min(end, len(state.data) - 1)
             payload = state.data[start : end + 1]
             extent = f"bytes {start}-{end}/{len(state.data)}"
             self._send_headers(206, len(payload), extent)
-            if start > 0 and state.failure in {"stalled", "truncated"}:
+            if state.failure == "truncated-open" or (
+                start > 0 and state.failure in {"stalled", "truncated"}
+            ):
                 _ = self.wfile.write(payload[:1])
                 if state.failure == "stalled":
                     _ = finish.wait(8)
@@ -126,8 +131,9 @@ def _client() -> TestClient:
     return TestClient(create_app(AppConfig(api_key="test")))
 
 
-def _sample(client: TestClient) -> Response:
-    pixels = [(127, 127), (128, 128), (252, 252), (383, 383), (-2, 0), (127, 127)]
+def _sample(client: TestClient, pixels: list[tuple[int, int]] | None = None) -> Response:
+    if pixels is None:
+        pixels = [(127, 127), (128, 128), (252, 252), (383, 383), (-2, 0), (127, 127)]
     lng, lat = transform(
         dem.MRDEM_CRS,
         "EPSG:4326",
@@ -217,3 +223,60 @@ def test_unreachable_remote_source_is_retryable(monkeypatch: pytest.MonkeyPatch)
         assert response.status_code == 503
         assert response.json()["error"]["code"] == "not_ready"
         assert "data" not in response.json()
+
+
+def test_truncated_cog_header_does_not_poison_same_version_cache(origin: Origin) -> None:
+    origin.failure = "truncated-open"
+    with _client() as client:
+        failed = _sample(client, [(10, 10)])
+        assert failed.status_code == 503
+        assert "data" not in failed.json()
+        origin.failure = ""
+        recovered = _sample(client, [(10, 10)])
+        assert recovered.status_code == 200
+        assert recovered.json()["source"]["etag"] == '"v1"'
+        assert recovered.json()["data"]["points"][0]["status"] == "ok"
+
+
+@pytest.mark.parametrize("failure", ["precondition", "truncated"])
+def test_unavailable_cog_tile_index_is_not_nodata(
+    origin: Origin, tmp_path: Path, failure: str
+) -> None:
+    raw, cog = tmp_path / "sparse.tif", tmp_path / "sparse-cog.tif"
+    with rasterio.open(
+        raw,
+        "w",
+        driver="GTiff",
+        width=8192,
+        height=8192,
+        count=1,
+        dtype="float32",
+        crs=dem.MRDEM_CRS,
+        transform=from_origin(_WEST, _NORTH, 30, 30),
+        nodata=_NODATA,
+        SPARSE_OK="YES",
+        tiled=True,
+        blockxsize=128,
+        blockysize=128,
+    ) as dataset:
+        dataset.write(np.full((128, 128), 22, dtype=np.float32), 1, window=((0, 128), (0, 128)))
+    copy(
+        raw,
+        cog,
+        driver="COG",
+        BLOCKSIZE=128,
+        SPARSE_OK="YES",
+        COMPRESS="DEFLATE",
+        BIGTIFF="YES",
+        OVERVIEWS="NONE",
+    )
+    origin.data = cog.read_bytes()
+    origin.failure = failure
+    with _client() as client:
+        failed = _sample(client, [(10, 10)])
+        assert failed.status_code == 503
+        assert "data" not in failed.json()
+        origin.failure = ""
+        recovered = _sample(client, [(10, 10)])
+        assert recovered.status_code == 200
+        assert recovered.json()["data"]["points"][0]["elevation_m"] == 22

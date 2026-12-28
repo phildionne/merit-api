@@ -39,6 +39,7 @@ _ROWCOL_CHUNK = 256
 
 _dataset: DatasetReader | None = None
 _dataset_lock = threading.Lock()
+_remote_cache_generation = 0
 logger = get_logger(__name__)
 
 
@@ -288,13 +289,14 @@ def _object_version(url: str) -> ObjectVersion:
 
 
 def _versioned_vsi_path(url: str, etag: str) -> str:
-    cache_url = f"{url.split('#', 1)[0]}#{quote(etag, safe='')}"
+    cache_url = f"{url.split('#', 1)[0]}#{quote(etag, safe='')}-{_remote_cache_generation}"
     return "/vsicurl?" + urlencode({"url": cache_url, "header.If-Match": etag})
 
 
 def sample_with_source(
     points: Sequence[tuple[float, float]] | None,
 ) -> tuple[list[SamplePointResult], ObjectVersion | None]:
+    global _remote_cache_generation
     if not _DEM_PATH.startswith(("https://", "http://")):
         if points:
             return sample_points(points), None
@@ -302,20 +304,27 @@ def sample_with_source(
         return [], None
     with _dataset_lock:
         version = _object_version(_DEM_PATH)
-        with (
-            rasterio.Env(
-                GDAL_CACHEMAX=128 * 1024**2,
-                CPL_VSIL_CURL_CACHE_SIZE=str(32 * 1024**2),
-                GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
-                GDAL_PAM_ENABLED="NO",
-                GDAL_HTTP_CONNECTTIMEOUT="2",
-                GDAL_HTTP_TIMEOUT="5",
-                GDAL_HTTP_MAX_RETRY="2",
-                GDAL_HTTP_RETRY_DELAY="0.25",
-                GDAL_NUM_THREADS="1",
-            ),
-            rasterio.open(_versioned_vsi_path(_DEM_PATH, version.etag), driver="GTiff") as dataset,
-        ):
-            validate_source(dataset, probe=False)
-            results = _sample(dataset, points) if points else []
+        try:
+            with (
+                rasterio.Env(
+                    GDAL_CACHEMAX=128 * 1024**2,
+                    CPL_VSIL_CURL_CACHE_SIZE=str(32 * 1024**2),
+                    GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+                    GDAL_PAM_ENABLED="NO",
+                    GDAL_HTTP_CONNECTTIMEOUT="2",
+                    GDAL_HTTP_TIMEOUT="5",
+                    GDAL_HTTP_MAX_RETRY="2",
+                    GDAL_HTTP_RETRY_DELAY="0.25",
+                    GDAL_NUM_THREADS="1",
+                    GTIFF_USE_DEFER_STRILE_LOADING="NO",
+                ),
+                rasterio.open(
+                    _versioned_vsi_path(_DEM_PATH, version.etag), driver="GTiff"
+                ) as dataset,
+            ):
+                validate_source(dataset, probe=False)
+                results = _sample(dataset, points) if points else []
+        except RasterioIOError:
+            _remote_cache_generation += 1
+            raise
         return results, version
