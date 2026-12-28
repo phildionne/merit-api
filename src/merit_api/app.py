@@ -27,7 +27,6 @@ from .models import (
     SampledPointResponse,
     SourceMetaResponse,
 )
-from .remote import ObjectVersion
 
 
 def api_key_is_configured(config: AppConfig) -> bool:
@@ -49,7 +48,7 @@ def require_api_key(
 
 def _sample_point_results(
     points: list[tuple[float, float]],
-) -> tuple[list[dem.SamplePointResult], ObjectVersion | None]:
+) -> tuple[list[dem.SamplePointResult], dem.ObjectVersion | None]:
     try:
         return dem.sample_with_source(points)
     except RasterioIOError:
@@ -76,7 +75,7 @@ def _extract_request_points(
 def _build_points_response(
     point_ids: list[str],
     sampled_results: list[dem.SamplePointResult],
-    version: ObjectVersion | None,
+    version: dem.ObjectVersion | None,
     request: Request,
     logger: logging.Logger,
 ) -> ElevationPointsResponse:
@@ -298,7 +297,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     def ready(response: Response) -> ReadyResponse:
         try:
-            dem.check_source()
+            _ = dem.sample_with_source(None)
             dem_ready = True
         except RasterioIOError:
             dem_ready = False

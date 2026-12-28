@@ -1,10 +1,15 @@
 import math
 import os
+import re
 import threading
-import time
 from collections.abc import Sequence
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from pathlib import Path
 from typing import Literal, TypedDict
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
 
 import numpy as np
 import rasterio
@@ -17,7 +22,6 @@ from rasterio.windows import Window
 
 from .logging import get_logger
 from .models import MRDEM_MAX_COMPRESSION_ERROR_M
-from .remote import REQUEST_TIMEOUT_S, ObjectVersion, RangeSource, RemoteReadError
 
 _DEM_PATH = os.getenv("MRDEM_PATH", "/data/mrdem/quebec-dtm.tif")
 MRDEM_CRS = rasterio.crs.CRS.from_epsg(3979)
@@ -35,13 +39,18 @@ _ROWCOL_CHUNK = 256
 
 _dataset: DatasetReader | None = None
 _dataset_lock = threading.Lock()
-_remote: RangeSource | None = None
 logger = get_logger(__name__)
 
 
 class SamplePointResult(TypedDict):
     elevation_m: float | None
     status: Literal["ok", "nodata", "out_of_coverage"]
+
+
+@dataclass(frozen=True)
+class ObjectVersion:
+    etag: str
+    last_modified: str
 
 
 def validate_grid(dataset: DatasetReader) -> None:
@@ -119,13 +128,10 @@ def _open_dataset() -> DatasetReader:
 
 
 def close_dataset() -> None:
-    global _dataset, _remote
+    global _dataset
     with _dataset_lock:
         dataset = _dataset
         _dataset = None
-        if _remote is not None:
-            _remote.shutdown()
-            _remote = None
     if dataset is not None:
         dataset.close()
         logger.info(
@@ -187,14 +193,12 @@ def _window_groups(
     ds: DatasetReader,
     rows: NDArray[np.int64],
     cols: NDArray[np.int64],
-    block_shape: tuple[int, int] | None = None,
 ) -> list[NDArray[np.intp]]:
     inside = np.flatnonzero((rows >= 0) & (rows < ds.height) & (cols >= 0) & (cols < ds.width))
     if not inside.size:
         return []
-    height, width = block_shape or (_WINDOW_SIZE_PX, _WINDOW_SIZE_PX)
-    buckets_per_row = (ds.width + width - 1) // width
-    keys = (rows[inside] // height) * buckets_per_row + cols[inside] // width
+    buckets_per_row = ds.width // _WINDOW_SIZE_PX + 1
+    keys = (rows[inside] // _WINDOW_SIZE_PX) * buckets_per_row + cols[inside] // _WINDOW_SIZE_PX
     order = np.argsort(keys, kind="stable")
     sorted_keys = keys[order]
     boundaries = np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1
@@ -251,19 +255,13 @@ def sample_points(
     return _sample(_open_dataset(), points)
 
 
-def _sample(
-    ds: DatasetReader, points: Sequence[tuple[float, float]], *, block_aligned: bool = False
-) -> list[SamplePointResult]:
+def _sample(ds: DatasetReader, points: Sequence[tuple[float, float]]) -> list[SamplePointResult]:
     results: list[SamplePointResult] = [
         {"elevation_m": None, "status": "out_of_coverage"} for _ in points
     ]
     grouped_indexes = _group_pixels(ds, points)
     rows, cols = np.asarray(list(grouped_indexes), dtype=np.int64).T
-    if block_aligned:
-        groups = _window_groups(ds, rows, cols, ds.block_shapes[0])
-        samples = _read_windows(ds, len(rows), rows, cols, groups)
-    else:
-        samples = _sample_unique(ds, rows, cols)
+    samples = _sample_unique(ds, rows, cols)
     for (row, col), indexes, sample in zip(grouped_indexes, grouped_indexes.values(), samples):
         if not (0 <= row < ds.height and 0 <= col < ds.width):
             continue
@@ -276,65 +274,48 @@ def _sample(
     return results
 
 
-def _sample_remote(
-    points: Sequence[tuple[float, float]],
-) -> tuple[list[SamplePointResult], ObjectVersion]:
-    global _remote
-    deadline = time.monotonic() + REQUEST_TIMEOUT_S
-    if not _dataset_lock.acquire(timeout=REQUEST_TIMEOUT_S):
-        raise RemoteReadError("MRDEM reader is busy")
+def _object_version(url: str) -> ObjectVersion:
     try:
-        if _remote is None:
-            _remote = RangeSource(_DEM_PATH)
-        source = _remote
-        try:
-            with source.request(deadline):
-                version = source.head()
-                source.pin(version)
-                with (
-                    rasterio.Env(
-                        GDAL_CACHEMAX=128 * 1024**2,
-                        GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
-                        GDAL_NUM_THREADS="1",
-                    ),
-                    rasterio.open("mrdem.tif", driver="GTiff", opener=source.open) as dataset,
-                ):
-                    validate_source(dataset, probe=False)
-                    results = _sample(dataset, points, block_aligned=True) if points else []
-            return results, version
-        except RasterioIOError as exc:
-            source.close()
-            logger.warning(
-                "dem_remote_read_failed",
-                extra={
-                    "event": "dem_remote_read_failed",
-                    "failure": str(source.error or exc),
-                },
-            )
-            raise
-        finally:
-            logger.info(
-                "dem_remote_read",
-                extra={
-                    "event": "dem_remote_read",
-                    "source_bytes_read": source.bytes_read,
-                    "source_range_count": source.range_count,
-                },
-            )
-    finally:
-        _dataset_lock.release()
+        with urlopen(Request(url, method="HEAD"), timeout=3) as response:
+            etag = response.headers.get("ETag", "").strip()
+            modified = response.headers.get("Last-Modified", "").strip()
+            if response.status != 200 or not re.fullmatch(r'"[\x21\x23-\x7e]+"', etag):
+                raise ValueError("MRDEM origin did not return a strong ETag")
+            _ = parsedate_to_datetime(modified)
+    except (OSError, HTTPException, ValueError) as exc:
+        raise RasterioIOError("Could not identify the current MRDEM object") from exc
+    return ObjectVersion(etag, modified)
+
+
+def _versioned_vsi_path(url: str, etag: str) -> str:
+    cache_url = f"{url.split('#', 1)[0]}#{quote(etag, safe='')}"
+    return "/vsicurl?" + urlencode({"url": cache_url, "header.If-Match": etag})
 
 
 def sample_with_source(
-    points: Sequence[tuple[float, float]],
+    points: Sequence[tuple[float, float]] | None,
 ) -> tuple[list[SamplePointResult], ObjectVersion | None]:
-    if "://" in _DEM_PATH:
-        return _sample_remote(points)
-    return sample_points(points), None
-
-
-def check_source() -> None:
-    if "://" in _DEM_PATH:
-        _ = _sample_remote(())
-    else:
+    if not _DEM_PATH.startswith(("https://", "http://")):
+        if points:
+            return sample_points(points), None
         _ = _open_dataset()
+        return [], None
+    with _dataset_lock:
+        version = _object_version(_DEM_PATH)
+        with (
+            rasterio.Env(
+                GDAL_CACHEMAX=128 * 1024**2,
+                CPL_VSIL_CURL_CACHE_SIZE=str(32 * 1024**2),
+                GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+                GDAL_PAM_ENABLED="NO",
+                GDAL_HTTP_CONNECTTIMEOUT="2",
+                GDAL_HTTP_TIMEOUT="5",
+                GDAL_HTTP_MAX_RETRY="2",
+                GDAL_HTTP_RETRY_DELAY="0.25",
+                GDAL_NUM_THREADS="1",
+            ),
+            rasterio.open(_versioned_vsi_path(_DEM_PATH, version.etag), driver="GTiff") as dataset,
+        ):
+            validate_source(dataset, probe=False)
+            results = _sample(dataset, points) if points else []
+        return results, version
