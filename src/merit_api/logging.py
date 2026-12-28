@@ -65,6 +65,9 @@ class JsonFormatter(logging.Formatter):
             "coverage_ratio",
             "dem_ready",
             "api_key_configured",
+            "failure",
+            "source_bytes_read",
+            "source_range_count",
         ):
             value = getattr(record, key, None)
             if value is not None:

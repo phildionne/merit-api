@@ -27,6 +27,7 @@ from .models import (
     SampledPointResponse,
     SourceMetaResponse,
 )
+from .remote import ObjectVersion
 
 
 def api_key_is_configured(config: AppConfig) -> bool:
@@ -48,9 +49,9 @@ def require_api_key(
 
 def _sample_point_results(
     points: list[tuple[float, float]],
-) -> list[dem.SamplePointResult]:
+) -> tuple[list[dem.SamplePointResult], ObjectVersion | None]:
     try:
-        return dem.sample_points(points)
+        return dem.sample_with_source(points)
     except RasterioIOError:
         raise ApiError(
             "not_ready",
@@ -75,6 +76,7 @@ def _extract_request_points(
 def _build_points_response(
     point_ids: list[str],
     sampled_results: list[dem.SamplePointResult],
+    version: ObjectVersion | None,
     request: Request,
     logger: logging.Logger,
 ) -> ElevationPointsResponse:
@@ -104,7 +106,12 @@ def _build_points_response(
 
     return ElevationPointsResponse(
         version=1,
-        source=SourceMetaResponse(generated_at=request.state.generated_at, request_id=request_id),
+        source=SourceMetaResponse(
+            generated_at=request.state.generated_at,
+            request_id=request_id,
+            etag=version.etag if version else None,
+            last_modified=version.last_modified if version else None,
+        ),
         data=ElevationPointsDataResponse(points=points),
         quality=coverage,
     )
@@ -291,7 +298,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     def ready(response: Response) -> ReadyResponse:
         try:
-            _ = dem._open_dataset()
+            dem.check_source()
             dem_ready = True
         except RasterioIOError:
             dem_ready = False
@@ -319,8 +326,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         request: Request,
     ) -> ElevationPointsResponse:
         point_ids, coords = _extract_request_points(payload)
-        sampled_results = _sample_point_results(coords)
-        return _build_points_response(point_ids, sampled_results, request, logger)
+        sampled_results, version = _sample_point_results(coords)
+        return _build_points_response(point_ids, sampled_results, version, request, logger)
 
     _ = app.middleware("http")(request_middleware)
     _ = app.exception_handler(ApiError)(handle_api_error)

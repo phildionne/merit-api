@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, field_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
 
 MRDEM_MAX_COMPRESSION_ERROR_M = 0.05
 
@@ -65,6 +65,8 @@ class SourceMetaResponse(BaseModel):
     max_compression_error_m: float = MRDEM_MAX_COMPRESSION_ERROR_M
     generated_at: datetime
     request_id: str
+    etag: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    last_modified: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_serializer("generated_at")
     def serialize_generated_at(self, generated_at: datetime) -> str:
