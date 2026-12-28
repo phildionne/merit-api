@@ -102,7 +102,10 @@ class RangeSource:
         self.bytes_read = self.range_count = 0
         timer = Timer(self.remaining(), self._interrupt)
         timer.daemon = True
-        timer.start()
+        try:
+            timer.start()
+        except RuntimeError as exc:
+            raise RemoteReadError("MRDEM could not start its read deadline") from exc
         try:
             yield
             self.check()
@@ -149,8 +152,12 @@ class RangeSource:
         if self._connecting is None:
             result: Future[HTTPSConnection] = Future()
             candidate = HTTPSConnection(self.connection.host, self.connection.port, timeout=budget)
+            try:
+                Thread(target=_connect, args=(candidate, result), daemon=True).start()
+            except RuntimeError as exc:
+                candidate.close()
+                raise RemoteReadError("MRDEM could not start its HTTPS connection") from exc
             self._connecting = result
-            Thread(target=_connect, args=(candidate, result), daemon=True).start()
         result = self._connecting
         if not wait((result,), timeout=budget).done:
             raise RemoteReadError("MRDEM HTTPS connection timed out")

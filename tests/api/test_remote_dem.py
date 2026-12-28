@@ -239,3 +239,22 @@ def test_connection_attempt_cannot_hold_the_reader_past_the_deadline(
         assert connected.wait(1)
         monkeypatch.setattr(dem, "REQUEST_TIMEOUT_S", 5)
         assert _sample(client).status_code == 200
+
+
+def test_connection_thread_start_failure_does_not_poison_the_reader(
+    origin: Origin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @final
+    class BrokenThread(Thread):
+        @override
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    with _client() as client:
+        monkeypatch.setattr(remote, "Thread", BrokenThread)
+        response = _sample(client)
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "not_ready"
+        assert not origin.requests
+        monkeypatch.setattr(remote, "Thread", Thread)
+        assert _sample(client).status_code == 200
