@@ -2,7 +2,7 @@
 
 River elevation API backed by [NRCan CanElevation MRDEM-30 DTM](https://datacube.services.geo.ca/pgstac/api/collections/mrdem-30) (OGL-Canada), using the native 30 m Canada Atlas Lambert grid (EPSG:3979) and elevations in metres relative to CGVD2013. The service name and existing HTTP response fields remain unchanged; `source.provider` identifies the actual data source.
 
-The API queries a local Québec-area Cloud Optimized GeoTIFF (COG), taking the minimum valid elevation among the containing cell and its eight neighbors. There are no request-time calls to NRCan.
+The API takes the minimum valid elevation among the containing cell and its eight neighbors. `MRDEM_PATH` selects one Cloud Optimized GeoTIFF (COG): it defaults to the existing local Québec-area clip, but can point directly at NRCan's national file for Canada-wide coverage.
 
 ## Quickstart: Data
 
@@ -168,7 +168,7 @@ API Endpoints:
 - **GET `/health`** is liveness-only and always returns HTTP 200 with `{ "ok": true, "status": "alive" }`. Docker `HEALTHCHECK` probes this endpoint.
 - **GET `/ready`** is readiness and returns:
   - HTTP 200 with `{ "ok": true, "status": "ready", "checks": { "api_key": true, "dem": true } }` when the service is ready.
-  - HTTP 503 with `{ "ok": false, "status": "not_ready", "checks": ... }` when API key or DEM prerequisites are missing. At initialization, the DEM check validates the local single-band 30 m EPSG:3979 COG and reads a 1×1 band-1 window; it does not verify every block or reopen the file on subsequent successful readiness checks.
+  - HTTP 503 with `{ "ok": false, "status": "not_ready", "checks": ... }` when API key or DEM prerequisites are missing. The local check opens the raster once and reads a 1×1 window. The remote check validates the current object and its GeoTIFF metadata. Neither checks every block.
 - **POST `/elevations`**:
   - Accepts a JSON body containing `points`.
   - Each point must include a unique string `id` plus GeoJSON-style `coordinates` in `[lng, lat]` order.
@@ -176,8 +176,10 @@ API Endpoints:
   - Returns the original `id` alongside `elevation_m` and `status`; coordinates are transformed from WGS84 into the native grid. The minimum finite, non-nodata value of the containing cell and its eight neighbors is sampled once per unique pixel. Neighborhoods are clipped at raster edges; a neighborhood with no valid cells returns `nodata`.
   - Preserves point order in the response.
   - Reports `source.provider: "mrdem"` and `source.max_compression_error_m: 0.05` so clients can track the source and bounded compression error without deployment-specific configuration. The compression bound is not a claim about absolute DEM or water-surface accuracy.
+  - For HTTPS sources, also reports `source.etag` (including quotes) and `source.last_modified` (HTTP date) for the exact object read. The local default retains its existing response shape.
   - Aggregates `quality` from the returned point statuses.
   - Out-of-coverage points return `status: "out_of_coverage"` and `elevation_m: null` in the payload (HTTP 200).
+  - An unavailable, slow, incomplete, or changed remote object returns HTTP 503 (`error.code: "not_ready"`) for the entire request; no partial elevations or blank substitutes are returned.
 
 Error envelope:
 
@@ -290,7 +292,11 @@ Check service state and recent logs, `/ready`, and authenticated `/elevations` a
 Primary environment variables:
 
 - `API_KEY`: shared secret for `X-API-Key`; required for successful `/elevations` requests and for `/ready` to return HTTP 200
-- `MRDEM_PATH` (default `/data/mrdem/quebec-dtm.tif`): path to the local MRDEM COG. The old `DEM_PATH` setting is ignored.
+- `MRDEM_PATH` (default `/data/mrdem/quebec-dtm.tif`): local MRDEM COG or HTTPS URL, e.g. `https://canelevation-dem.s3.ca-central-1.amazonaws.com/mrdem-30/mrdem-30-dtm.tif`. The old `DEM_PATH` setting is ignored.
+
+Remote sampling checks the object version with HEAD on each request. GDAL `/vsicurl` handles conditional byte-range reads (`If-Match`), connection reuse, and retries; it may also issue its own HEAD on a cold open. The origin must honor `If-Match` as NRCan's S3 endpoint does. A URL fragment changes the GDAL cache key on a new ETag or a failed read, without changing the URL sent to NRCan. This prevents stale or incomplete data from being reused. GDAL loads the TIFF tile index eagerly so a failed index range cannot be mistaken for a sparse tile. Local and remote sources share the existing window sampler.
+
+The `/vsicurl` cache is capped at 32 MiB and the GDAL block cache at 128 MiB. GDAL uses a 2 s connect timeout, a 5 s transfer timeout, and up to two retries on eligible failures. These are per transfer, not an overall profile deadline.
 
 Optional:
 

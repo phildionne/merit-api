@@ -1,9 +1,15 @@
 import math
 import os
+import re
 import threading
 from collections.abc import Sequence
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from pathlib import Path
 from typing import Literal, TypedDict
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
 
 import numpy as np
 import rasterio
@@ -33,12 +39,19 @@ _ROWCOL_CHUNK = 256
 
 _dataset: DatasetReader | None = None
 _dataset_lock = threading.Lock()
+_remote_cache_generation = 0
 logger = get_logger(__name__)
 
 
 class SamplePointResult(TypedDict):
     elevation_m: float | None
     status: Literal["ok", "nodata", "out_of_coverage"]
+
+
+@dataclass(frozen=True)
+class ObjectVersion:
+    etag: str
+    last_modified: str
 
 
 def validate_grid(dataset: DatasetReader) -> None:
@@ -55,7 +68,7 @@ def validate_grid(dataset: DatasetReader) -> None:
         raise RasterioIOError("Expected a single-band 30 m MRDEM DTM (EPSG:3979)")
 
 
-def validate_source(dataset: DatasetReader) -> None:
+def validate_source(dataset: DatasetReader, *, probe: bool = True) -> None:
     validate_grid(dataset)
     structure = dataset.tags(ns="IMAGE_STRUCTURE")
     if structure.get("LAYOUT") != "COG":
@@ -80,7 +93,8 @@ def validate_source(dataset: DatasetReader) -> None:
         or dataset.tags(bidx=1, ns="IMAGE_STRUCTURE").get("NBITS", "32") != "32"
     ):
         raise RasterioIOError("Expected MRDEM Float32 storage without bit truncation")
-    _ = dataset.read(1, window=Window.from_slices((0, 1), (0, 1)))
+    if probe:
+        _ = dataset.read(1, window=Window.from_slices((0, 1), (0, 1)))
 
 
 def _open_dataset() -> DatasetReader:
@@ -239,8 +253,10 @@ def sample_points(
 ) -> list[SamplePointResult]:
     if not points:
         return []
+    return _sample(_open_dataset(), points)
 
-    ds = _open_dataset()
+
+def _sample(ds: DatasetReader, points: Sequence[tuple[float, float]]) -> list[SamplePointResult]:
     results: list[SamplePointResult] = [
         {"elevation_m": None, "status": "out_of_coverage"} for _ in points
     ]
@@ -257,3 +273,58 @@ def sample_points(
                 else {"elevation_m": None, "status": "nodata"}
             )
     return results
+
+
+def _object_version(url: str) -> ObjectVersion:
+    try:
+        with urlopen(Request(url, method="HEAD"), timeout=3) as response:
+            etag = response.headers.get("ETag", "").strip()
+            modified = response.headers.get("Last-Modified", "").strip()
+            if response.status != 200 or not re.fullmatch(r'"[\x21\x23-\x7e]+"', etag):
+                raise ValueError("MRDEM origin did not return a strong ETag")
+            _ = parsedate_to_datetime(modified)
+    except (OSError, HTTPException, ValueError) as exc:
+        raise RasterioIOError("Could not identify the current MRDEM object") from exc
+    return ObjectVersion(etag, modified)
+
+
+def _versioned_vsi_path(url: str, etag: str) -> str:
+    cache_url = f"{url.split('#', 1)[0]}#{quote(etag, safe='')}-{_remote_cache_generation}"
+    return "/vsicurl?" + urlencode({"url": cache_url, "header.If-Match": etag})
+
+
+def sample_with_source(
+    points: Sequence[tuple[float, float]] | None,
+) -> tuple[list[SamplePointResult], ObjectVersion | None]:
+    global _remote_cache_generation
+    if not _DEM_PATH.startswith(("https://", "http://")):
+        if points:
+            return sample_points(points), None
+        _ = _open_dataset()
+        return [], None
+    with _dataset_lock:
+        version = _object_version(_DEM_PATH)
+        try:
+            with (
+                rasterio.Env(
+                    GDAL_CACHEMAX=128 * 1024**2,
+                    CPL_VSIL_CURL_CACHE_SIZE=str(32 * 1024**2),
+                    GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+                    GDAL_PAM_ENABLED="NO",
+                    GDAL_HTTP_CONNECTTIMEOUT="2",
+                    GDAL_HTTP_TIMEOUT="5",
+                    GDAL_HTTP_MAX_RETRY="2",
+                    GDAL_HTTP_RETRY_DELAY="0.25",
+                    GDAL_NUM_THREADS="1",
+                    GTIFF_USE_DEFER_STRILE_LOADING="NO",
+                ),
+                rasterio.open(
+                    _versioned_vsi_path(_DEM_PATH, version.etag), driver="GTiff"
+                ) as dataset,
+            ):
+                validate_source(dataset, probe=False)
+                results = _sample(dataset, points) if points else []
+        except RasterioIOError:
+            _remote_cache_generation += 1
+            raise
+        return results, version
