@@ -18,6 +18,23 @@ from scripts import prepare_mrdem
 pytestmark = pytest.mark.skipif(shutil.which("gdal_translate") is None, reason="GDAL CLI required")
 
 
+@pytest.mark.parametrize(
+    ("serving_path", "expected_output"),
+    [
+        ("https://example.test/source.tif", prepare_mrdem.DEFAULT_OUTPUT),
+        ("/data/custom.tif", "/data/custom.tif"),
+    ],
+)
+def test_output_defaults_to_a_local_path(
+    monkeypatch: pytest.MonkeyPatch, serving_path: str, expected_output: str
+) -> None:
+    monkeypatch.setenv("MRDEM_PATH", serving_path)
+    monkeypatch.setattr(sys, "argv", ["prepare_mrdem.py"])
+    with patch.object(prepare_mrdem, "prepare") as prepare:
+        prepare_mrdem.main()
+    assert prepare.call_args.args[1] == Path(expected_output)
+
+
 def test_prepare_native_grid_and_invalidates_when_source_or_bbox_changes(tmp_path: Path) -> None:
     source = tmp_path / "source.tif"
     output = tmp_path / "mrdem" / "clip.tif"

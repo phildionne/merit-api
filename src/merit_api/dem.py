@@ -124,7 +124,7 @@ def close_dataset() -> None:
         dataset = _dataset
         _dataset = None
         if _remote is not None:
-            _remote.close()
+            _remote.shutdown()
             _remote = None
     if dataset is not None:
         dataset.close()

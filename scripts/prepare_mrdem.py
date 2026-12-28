@@ -376,7 +376,10 @@ def railway_action(action: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--source", default=SOURCE)
-    _ = parser.add_argument("--output", type=Path, default=os.getenv("MRDEM_PATH", DEFAULT_OUTPUT))
+    serving_path = os.getenv("MRDEM_PATH", DEFAULT_OUTPUT)
+    _ = parser.add_argument(
+        "--output", type=Path, default=DEFAULT_OUTPUT if "://" in serving_path else serving_path
+    )
     _ = parser.add_argument("--bbox", nargs=4, type=float, default=DEFAULT_BBOX)
     _ = parser.add_argument("--max-output-bytes", type=int)
     _ = parser.add_argument(

@@ -210,3 +210,32 @@ def test_remote_failure_is_retryable_and_never_returns_blank_points(
                 '"v1"',
                 '"v1"',
             ]
+
+
+def test_connection_attempt_cannot_hold_the_reader_past_the_deadline(
+    origin: Origin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release, connected = Event(), Event()
+    connect = HTTPConnection.connect
+
+    def slow_connect(connection: HTTPConnection) -> None:
+        _ = release.wait(3)
+        connect(connection)
+        connected.set()
+
+    monkeypatch.setattr(HTTPConnection, "connect", slow_connect)
+    monkeypatch.setattr(dem, "REQUEST_TIMEOUT_S", 0.2)
+    with _client() as client:
+        try:
+            started = time.monotonic()
+            response = _sample(client)
+            assert time.monotonic() - started < 1.5
+            assert response.status_code == 503
+            assert response.json()["error"]["code"] == "not_ready"
+            assert not connected.is_set()
+            assert not origin.requests
+        finally:
+            release.set()
+        assert connected.wait(1)
+        monkeypatch.setattr(dem, "REQUEST_TIMEOUT_S", 5)
+        assert _sample(client).status_code == 200

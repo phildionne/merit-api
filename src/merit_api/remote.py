@@ -5,11 +5,12 @@ import socket
 import time
 from collections import OrderedDict
 from collections.abc import Generator
+from concurrent.futures import Future, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException, HTTPResponse, HTTPSConnection, RemoteDisconnected
-from threading import Timer
+from threading import Thread, Timer
 from typing import final, override
 from urllib.parse import urlsplit
 
@@ -47,6 +48,25 @@ class ObjectVersion:
         return cls(etag, modified, size)
 
 
+def _connect(connection: HTTPSConnection, result: Future[HTTPSConnection]) -> None:
+    try:
+        connection.connect()
+    except (OSError, HTTPException, ValueError) as exc:
+        connection.close()
+        result.set_exception(exc)
+    else:
+        result.set_result(connection)
+    finally:
+        if not result.done():
+            connection.close()
+            result.set_exception(RemoteReadError("MRDEM HTTPS connection failed"))
+
+
+def _close_after_connect(result: Future[HTTPSConnection]) -> None:
+    if result.exception() is None:
+        result.result().close()
+
+
 @final
 class RangeSource:
     def __init__(self, url: str) -> None:
@@ -73,6 +93,7 @@ class RangeSource:
         self.range_count = 0
         self._deadline: float = 0
         self._socket: socket.socket | None = None
+        self._connecting: Future[HTTPSConnection] | None = None
 
     @contextmanager
     def request(self, deadline: float) -> Generator[None]:
@@ -111,18 +132,37 @@ class RangeSource:
     def close(self) -> None:
         self.connection.close()
 
+    def shutdown(self) -> None:
+        self.close()
+        if self._connecting is not None:
+            self._connecting.add_done_callback(_close_after_connect)
+            self._connecting = None
+
     def pin(self, version: ObjectVersion) -> None:
         if self.version != version:
             self._cache.clear()
             self._cache_size = 0
             self.version = version
 
+    def _connected(self) -> HTTPSConnection:
+        budget = min(_SOCKET_TIMEOUT_S, self.remaining())
+        if self._connecting is None:
+            result: Future[HTTPSConnection] = Future()
+            candidate = HTTPSConnection(self.connection.host, self.connection.port, timeout=budget)
+            self._connecting = result
+            Thread(target=_connect, args=(candidate, result), daemon=True).start()
+        result = self._connecting
+        if not wait((result,), timeout=budget).done:
+            raise RemoteReadError("MRDEM HTTPS connection timed out")
+        self._connecting = None
+        self.connection = result.result()
+        return self.connection
+
     def _send(self, method: str, headers: dict[str, str]) -> HTTPResponse:
+        reused = self.connection.sock is not None
         connection = self.connection
-        reused = connection.sock is not None
-        connection.timeout = min(_SOCKET_TIMEOUT_S, self.remaining())
         if not reused:
-            connection.connect()
+            connection = self._connected()
         self._socket = connection.sock
         if self._socket is not None:
             self._socket.settimeout(min(_SOCKET_TIMEOUT_S, self.remaining()))
@@ -166,6 +206,7 @@ class RangeSource:
             if (
                 response.getheader("Content-Range") != f"bytes {start}-{last}/{version.size}"
                 or response.getheader("Content-Length") != str(count)
+                or response.getheader("Transfer-Encoding") is not None
                 or response.getheader("Content-Encoding", "identity") != "identity"
                 or ObjectVersion.from_response(response, size=version.size) != version
             ):
